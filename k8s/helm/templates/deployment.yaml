@@ -1,0 +1,61 @@
+{{- range $key, $service := .Values.services }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $service.name }}
+  namespace: {{ include "ecommerce.namespace" $ }}
+  labels:
+    {{- include "ecommerce.serviceLabels" (dict "name" $service.name "context" $) | nindent 4 }}
+spec:
+  replicas: {{ $service.replicas }}
+  selector:
+    matchLabels:
+      {{- include "ecommerce.serviceSelectorLabels" (dict "name" $service.name "context" $) | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "ecommerce.serviceSelectorLabels" (dict "name" $service.name "context" $) | nindent 8 }}
+      annotations:
+        checksum/config: {{ toJson $service.env | sha256sum }}
+    spec:
+      containers:
+        - name: {{ $service.name }}
+          image: "{{ $service.image.repository }}:{{ $service.image.tag }}"
+          imagePullPolicy: {{ include "ecommerce.imagePullPolicy" $ }}
+          ports:
+            - containerPort: {{ $service.port }}
+              name: http
+              protocol: TCP
+            {{- if $service.grpcPort }}
+            - containerPort: {{ $service.grpcPort }}
+              name: grpc
+              protocol: TCP
+            {{- end }}
+          envFrom:
+            - configMapRef:
+                name: {{ $service.name }}-config
+          resources:
+            requests:
+              cpu: {{ $service.resources.requests.cpu }}
+              memory: {{ $service.resources.requests.memory }}
+            limits:
+              cpu: {{ $service.resources.limits.cpu }}
+              memory: {{ $service.resources.limits.memory }}
+          livenessProbe:
+            httpGet:
+              path: {{ $service.healthCheck.path }}
+              port: http
+            initialDelaySeconds: {{ $service.healthCheck.initialDelaySeconds }}
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: {{ $service.healthCheck.path }}
+              port: http
+            initialDelaySeconds: {{ div $service.healthCheck.initialDelaySeconds 2 | default 5 }}
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 3
+{{- end }}

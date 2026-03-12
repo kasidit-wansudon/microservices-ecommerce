@@ -1,0 +1,172 @@
+package middleware
+
+import (
+	"fmt"
+	"net/http"
+	"sync"
+	"time"
+
+	"github.com/gin-gonic/gin"
+)
+
+// CircuitState represents the state of a circuit breaker.
+type CircuitState int
+
+const (
+	// StateClosed is the normal state; requests flow through.
+	StateClosed CircuitState = iota
+	// StateOpen means the circuit is tripped; requests are rejected immediately.
+	StateOpen
+	// StateHalfOpen allows a single probe request to test recovery.
+	StateHalfOpen
+)
+
+// String returns the human-readable name of the circuit state.
+func (s CircuitState) String() string {
+	switch s {
+	case StateClosed:
+		return "closed"
+	case StateOpen:
+		return "open"
+	case StateHalfOpen:
+		return "half-open"
+	default:
+		return "unknown"
+	}
+}
+
+// CircuitBreakerConfig holds the tunables for a circuit breaker.
+type CircuitBreakerConfig struct {
+	// MaxFailures is the number of consecutive failures before the circuit opens.
+	MaxFailures int
+	// Timeout is how long the circuit stays open before transitioning to half-open.
+	Timeout time.Duration
+}
+
+// DefaultCircuitBreakerConfig returns sensible defaults.
+func DefaultCircuitBreakerConfig() CircuitBreakerConfig {
+	return CircuitBreakerConfig{
+		MaxFailures: 5,
+		Timeout:     30 * time.Second,
+	}
+}
+
+// serviceCircuit tracks the circuit state for one backend service.
+type serviceCircuit struct {
+	mu              sync.Mutex
+	state           CircuitState
+	failures        int
+	lastFailureTime time.Time
+}
+
+// CircuitBreaker manages circuit breakers for multiple backend services.
+type CircuitBreaker struct {
+	mu       sync.RWMutex
+	circuits map[string]*serviceCircuit
+	config   CircuitBreakerConfig
+}
+
+// NewCircuitBreaker creates a CircuitBreaker with the given configuration.
+func NewCircuitBreaker(cfg CircuitBreakerConfig) *CircuitBreaker {
+	return &CircuitBreaker{
+		circuits: make(map[string]*serviceCircuit),
+		config:   cfg,
+	}
+}
+
+// getCircuit returns (or lazily creates) the circuit for a service.
+func (cb *CircuitBreaker) getCircuit(service string) *serviceCircuit {
+	cb.mu.RLock()
+	sc, ok := cb.circuits[service]
+	cb.mu.RUnlock()
+	if ok {
+		return sc
+	}
+
+	cb.mu.Lock()
+	defer cb.mu.Unlock()
+
+	// Double-check after acquiring write lock.
+	if sc, ok = cb.circuits[service]; ok {
+		return sc
+	}
+	sc = &serviceCircuit{state: StateClosed}
+	cb.circuits[service] = sc
+	return sc
+}
+
+// AllowRequest checks whether a request to the given service should proceed.
+// It returns true if allowed, false if the circuit is open.
+func (cb *CircuitBreaker) AllowRequest(service string) bool {
+	sc := cb.getCircuit(service)
+	sc.mu.Lock()
+	defer sc.mu.Unlock()
+
+	switch sc.state {
+	case StateClosed:
+		return true
+	case StateOpen:
+		// Check if the timeout has elapsed; if so, transition to half-open.
+		if time.Since(sc.lastFailureTime) > cb.config.Timeout {
+			sc.state = StateHalfOpen
+			return true
+		}
+		return false
+	case StateHalfOpen:
+		// Allow one probe request in half-open state.
+		return true
+	default:
+		return true
+	}
+}
+
+// RecordSuccess marks a successful response from a service, resetting the
+// circuit to closed.
+func (cb *CircuitBreaker) RecordSuccess(service string) {
+	sc := cb.getCircuit(service)
+	sc.mu.Lock()
+	defer sc.mu.Unlock()
+
+	sc.failures = 0
+	sc.state = StateClosed
+}
+
+// RecordFailure marks a failed response from a service. If the consecutive
+// failure count exceeds MaxFailures the circuit opens.
+func (cb *CircuitBreaker) RecordFailure(service string) {
+	sc := cb.getCircuit(service)
+	sc.mu.Lock()
+	defer sc.mu.Unlock()
+
+	sc.failures++
+	sc.lastFailureTime = time.Now()
+
+	if sc.failures >= cb.config.MaxFailures {
+		sc.state = StateOpen
+	}
+}
+
+// Middleware returns a Gin middleware that guards a named service with this
+// circuit breaker. When the circuit is open, requests receive a 503 Service
+// Unavailable response without being forwarded.
+func (cb *CircuitBreaker) Middleware(service string) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if !cb.AllowRequest(service) {
+			c.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{
+				"error":   fmt.Sprintf("service %s is temporarily unavailable", service),
+				"circuit": "open",
+			})
+			return
+		}
+
+		c.Next()
+
+		// Record result based on response status code.
+		status := c.Writer.Status()
+		if status >= http.StatusInternalServerError {
+			cb.RecordFailure(service)
+		} else {
+			cb.RecordSuccess(service)
+		}
+	}
+}

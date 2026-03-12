@@ -1,0 +1,60 @@
+syntax = "proto3";
+
+package ecommerce.payment;
+
+option go_package = "github.com/kasidit-wansudon/microservices-ecommerce/proto/payment";
+
+service PaymentService {
+  rpc ProcessPayment(ProcessPaymentRequest) returns (PaymentResponse);
+  rpc GetPayment(GetPaymentRequest) returns (PaymentResponse);
+  rpc RefundPayment(RefundPaymentRequest) returns (RefundResponse);
+  rpc GetPaymentByOrderID(GetPaymentByOrderIDRequest) returns (PaymentResponse);
+}
+
+message Payment {
+  string id = 1;
+  string order_id = 2;
+  string user_id = 3;
+  double amount = 4;
+  string currency = 5;
+  string status = 6;
+  string stripe_payment_intent_id = 7;
+  string idempotency_key = 8;
+  string created_at = 9;
+  string updated_at = 10;
+}
+
+message ProcessPaymentRequest {
+  string order_id = 1;
+  string user_id = 2;
+  double amount = 3;
+  string currency = 4;
+  string payment_method_id = 5;
+  string idempotency_key = 6;
+}
+
+message PaymentResponse {
+  Payment payment = 1;
+  string client_secret = 2;
+}
+
+message GetPaymentRequest {
+  string id = 1;
+}
+
+message GetPaymentByOrderIDRequest {
+  string order_id = 1;
+}
+
+message RefundPaymentRequest {
+  string payment_id = 1;
+  double amount = 2;
+  string reason = 3;
+}
+
+message RefundResponse {
+  bool success = 1;
+  string refund_id = 2;
+  double amount = 3;
+  string status = 4;
+}

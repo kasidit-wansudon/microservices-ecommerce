@@ -1,0 +1,255 @@
+# Default values for ecommerce Helm chart
+
+global:
+  namespace: ecommerce
+  imagePullPolicy: IfNotPresent
+
+# Application Services
+services:
+  apiGateway:
+    name: api-gateway
+    replicas: 2
+    image:
+      repository: ecommerce/api-gateway
+      tag: latest
+    port: 8080
+    serviceType: LoadBalancer
+    resources:
+      requests:
+        cpu: 100m
+        memory: 128Mi
+      limits:
+        cpu: 500m
+        memory: 512Mi
+    env:
+      SERVER_PORT: "8080"
+      PRODUCT_SERVICE_URL: "http://product-service:8081"
+      ORDER_SERVICE_URL: "http://order-service:8082"
+      PAYMENT_SERVICE_URL: "http://payment-service:8083"
+      USER_SERVICE_URL: "http://user-service:8084"
+      NOTIFICATION_SERVICE_URL: "http://notification-service:8085"
+      REDIS_URL: "redis://redis:6379"
+    healthCheck:
+      path: /health
+      initialDelaySeconds: 10
+    autoscaling:
+      enabled: true
+      minReplicas: 2
+      maxReplicas: 10
+      targetCPUUtilizationPercentage: 70
+
+  productService:
+    name: product-service
+    replicas: 2
+    image:
+      repository: ecommerce/product-service
+      tag: latest
+    port: 8081
+    grpcPort: 9081
+    serviceType: ClusterIP
+    resources:
+      requests:
+        cpu: 100m
+        memory: 128Mi
+      limits:
+        cpu: 500m
+        memory: 512Mi
+    env:
+      SERVER_PORT: "8081"
+      GRPC_PORT: "9081"
+      DATABASE_URL: "postgres://postgres:postgres@postgres:5432/products_db?sslmode=disable"
+      REDIS_URL: "redis://redis:6379"
+      ELASTICSEARCH_URL: "http://elasticsearch:9200"
+    healthCheck:
+      path: /health
+      initialDelaySeconds: 15
+    autoscaling:
+      enabled: true
+      minReplicas: 2
+      maxReplicas: 8
+      targetCPUUtilizationPercentage: 70
+
+  orderService:
+    name: order-service
+    replicas: 2
+    image:
+      repository: ecommerce/order-service
+      tag: latest
+    port: 8082
+    grpcPort: 9082
+    serviceType: ClusterIP
+    resources:
+      requests:
+        cpu: 100m
+        memory: 128Mi
+      limits:
+        cpu: 500m
+        memory: 512Mi
+    env:
+      SERVER_PORT: "8082"
+      GRPC_PORT: "9082"
+      DATABASE_URL: "postgres://postgres:postgres@postgres:5432/orders_db?sslmode=disable"
+      REDIS_URL: "redis://redis:6379"
+      RABBITMQ_URL: "amqp://guest:guest@rabbitmq:5672/"
+      PRODUCT_SERVICE_GRPC: "product-service:9081"
+      PAYMENT_SERVICE_GRPC: "payment-service:9083"
+    healthCheck:
+      path: /health
+      initialDelaySeconds: 15
+    autoscaling:
+      enabled: true
+      minReplicas: 2
+      maxReplicas: 8
+      targetCPUUtilizationPercentage: 70
+
+  paymentService:
+    name: payment-service
+    replicas: 2
+    image:
+      repository: ecommerce/payment-service
+      tag: latest
+    port: 8083
+    grpcPort: 9083
+    serviceType: ClusterIP
+    resources:
+      requests:
+        cpu: 100m
+        memory: 128Mi
+      limits:
+        cpu: 500m
+        memory: 512Mi
+    env:
+      SERVER_PORT: "8083"
+      GRPC_PORT: "9083"
+      DATABASE_URL: "postgres://postgres:postgres@postgres:5432/payments_db?sslmode=disable"
+      REDIS_URL: "redis://redis:6379"
+    healthCheck:
+      path: /health
+      initialDelaySeconds: 15
+    autoscaling:
+      enabled: true
+      minReplicas: 2
+      maxReplicas: 8
+      targetCPUUtilizationPercentage: 70
+
+  userService:
+    name: user-service
+    replicas: 2
+    image:
+      repository: ecommerce/user-service
+      tag: latest
+    port: 8084
+    serviceType: ClusterIP
+    resources:
+      requests:
+        cpu: 100m
+        memory: 128Mi
+      limits:
+        cpu: 500m
+        memory: 512Mi
+    env:
+      PORT: "8084"
+      DATABASE_HOST: "postgres"
+      DATABASE_PORT: "5432"
+      DATABASE_USER: "postgres"
+      DATABASE_PASSWORD: "postgres"
+      DATABASE_NAME: "users_db"
+      JWT_EXPIRATION: "3600"
+    healthCheck:
+      path: /health
+      initialDelaySeconds: 20
+    autoscaling:
+      enabled: true
+      minReplicas: 2
+      maxReplicas: 8
+      targetCPUUtilizationPercentage: 70
+
+  notificationService:
+    name: notification-service
+    replicas: 2
+    image:
+      repository: ecommerce/notification-service
+      tag: latest
+    port: 8085
+    serviceType: ClusterIP
+    resources:
+      requests:
+        cpu: 50m
+        memory: 64Mi
+      limits:
+        cpu: 250m
+        memory: 256Mi
+    env:
+      PORT: "8085"
+      RABBITMQ_URL: "amqp://guest:guest@rabbitmq:5672/"
+      SMTP_HOST: "smtp.mailtrap.io"
+      SMTP_PORT: "587"
+      FROM_EMAIL: "noreply@ecommerce.com"
+    healthCheck:
+      path: /health
+      initialDelaySeconds: 20
+    autoscaling:
+      enabled: false
+      minReplicas: 2
+      maxReplicas: 4
+      targetCPUUtilizationPercentage: 70
+
+# Infrastructure
+infrastructure:
+  postgres:
+    enabled: true
+    image: postgres:16-alpine
+    storage: 10Gi
+    resources:
+      requests:
+        cpu: 100m
+        memory: 256Mi
+      limits:
+        cpu: 500m
+        memory: 1Gi
+
+  redis:
+    enabled: true
+    image: redis:7-alpine
+    maxMemory: 256mb
+    resources:
+      requests:
+        cpu: 50m
+        memory: 64Mi
+      limits:
+        cpu: 250m
+        memory: 512Mi
+
+  rabbitmq:
+    enabled: true
+    image: rabbitmq:3-management-alpine
+    resources:
+      requests:
+        cpu: 100m
+        memory: 256Mi
+      limits:
+        cpu: 500m
+        memory: 512Mi
+
+  elasticsearch:
+    enabled: true
+    image: elasticsearch:8.12.0
+    storage: 10Gi
+    javaOpts: "-Xms512m -Xmx512m"
+    resources:
+      requests:
+        cpu: 200m
+        memory: 1Gi
+      limits:
+        cpu: "1"
+        memory: 2Gi
+
+# Ingress
+ingress:
+  enabled: true
+  className: nginx
+  host: api.ecommerce.local
+  annotations:
+    nginx.ingress.kubernetes.io/rewrite-target: /
+    nginx.ingress.kubernetes.io/ssl-redirect: "false"
+    nginx.ingress.kubernetes.io/proxy-body-size: "10m"

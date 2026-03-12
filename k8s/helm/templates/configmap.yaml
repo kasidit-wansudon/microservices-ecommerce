@@ -1,0 +1,14 @@
+{{- range $key, $service := .Values.services }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $service.name }}-config
+  namespace: {{ include "ecommerce.namespace" $ }}
+  labels:
+    {{- include "ecommerce.serviceLabels" (dict "name" $service.name "context" $) | nindent 4 }}
+data:
+  {{- range $envKey, $envValue := $service.env }}
+  {{ $envKey }}: {{ $envValue | quote }}
+  {{- end }}
+{{- end }}

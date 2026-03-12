@@ -1,0 +1,25 @@
+{{- range $key, $service := .Values.services }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $service.name }}
+  namespace: {{ include "ecommerce.namespace" $ }}
+  labels:
+    {{- include "ecommerce.serviceLabels" (dict "name" $service.name "context" $) | nindent 4 }}
+spec:
+  type: {{ $service.serviceType }}
+  selector:
+    {{- include "ecommerce.serviceSelectorLabels" (dict "name" $service.name "context" $) | nindent 4 }}
+  ports:
+    - name: http
+      port: {{ $service.port }}
+      targetPort: {{ $service.port }}
+      protocol: TCP
+    {{- if $service.grpcPort }}
+    - name: grpc
+      port: {{ $service.grpcPort }}
+      targetPort: {{ $service.grpcPort }}
+      protocol: TCP
+    {{- end }}
+{{- end }}
