@@ -53,6 +53,20 @@ describeWithDatabase('HTTP API', () => {
     await http().get(`/api/v1/users/${body.user.id}`).set(auth).expect(403);
   });
 
+  it('refuses values that cannot be stored', async () => {
+    const { body } = await http().post('/api/v1/auth/login').send({ email: ana.email, password: ana.password });
+    const auth = { Authorization: `Bearer ${body.accessToken}` };
+    for (const change of [{ firstName: null }, { lastName: '' }, { firstName: 'a\u0000b' }, { phone: '\u0000' }]) {
+      await http().put('/api/v1/users/profile').set(auth).send(change).expect(400);
+    }
+    await http()
+      .post('/api/v1/auth/register')
+      .send({ ...ana, email: `${randomUUID()}@example.com`, firstName: 'a\u0000b' })
+      .expect(400);
+    const profile = await http().get('/api/v1/users/profile').set(auth).expect(200);
+    expect(profile.body).toMatchObject({ firstName: 'Ana', lastName: 'Li', phone: '123' });
+  });
+
   it('creates the administrator, who may look at users', async () => {
     const { body } = await http().post('/api/v1/auth/login').send(admin);
     expect(body.user.role).toBe('admin');
