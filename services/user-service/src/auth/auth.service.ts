@@ -9,6 +9,7 @@ import { UserService } from '../user/user.service';
 import { RegisterDto } from './dto/register.dto';
 import { LoginDto } from './dto/login.dto';
 import { User } from '../user/user.entity';
+import { requireEnv } from '../config/env';
 
 export interface TokenPair {
   accessToken: string;
@@ -23,10 +24,19 @@ export interface AuthResponse {
 
 @Injectable()
 export class AuthService {
+  private readonly accessSecret = requireEnv('JWT_SECRET');
+  private readonly refreshSecret = requireEnv('JWT_REFRESH_SECRET');
+
   constructor(
     private readonly userService: UserService,
     private readonly jwtService: JwtService,
-  ) {}
+  ) {
+    // With one secret for both, a refresh token would work as an access token
+    // for seven days.
+    if (this.accessSecret === this.refreshSecret) {
+      throw new Error('JWT_SECRET and JWT_REFRESH_SECRET must be different');
+    }
+  }
 
   async register(registerDto: RegisterDto): Promise<AuthResponse> {
     const existingUser = await this.userService.findByEmail(registerDto.email);
@@ -62,16 +72,20 @@ export class AuthService {
   }
 
   async refreshToken(refreshToken: string): Promise<TokenPair> {
+    let user: User;
     try {
       const payload = this.jwtService.verify(refreshToken, {
-        secret: process.env.JWT_REFRESH_SECRET || 'refresh-secret-key',
+        secret: this.refreshSecret,
       });
 
-      const user = await this.userService.findById(payload.sub);
-      return this.generateTokens(user);
+      user = await this.userService.findById(payload.sub);
     } catch {
       throw new UnauthorizedException('Invalid refresh token');
     }
+    if (!user.isActive) {
+      throw new UnauthorizedException('Invalid refresh token');
+    }
+    return this.generateTokens(user);
   }
 
   async validateUser(email: string, pass: string): Promise<User> {
@@ -81,7 +95,7 @@ export class AuthService {
     }
 
     const isPasswordValid = await bcrypt.compare(pass, user.password);
-    if (!isPasswordValid) {
+    if (!isPasswordValid || !user.isActive) {
       throw new UnauthorizedException('Invalid credentials');
     }
 
@@ -97,11 +111,11 @@ export class AuthService {
 
     const [accessToken, refreshToken] = await Promise.all([
       this.jwtService.signAsync(payload, {
-        secret: process.env.JWT_SECRET || 'secret-key',
+        secret: this.accessSecret,
         expiresIn: '15m',
       }),
       this.jwtService.signAsync(payload, {
-        secret: process.env.JWT_REFRESH_SECRET || 'refresh-secret-key',
+        secret: this.refreshSecret,
         expiresIn: '7d',
       }),
     ]);

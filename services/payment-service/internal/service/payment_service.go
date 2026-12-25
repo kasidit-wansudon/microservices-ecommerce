@@ -2,174 +2,138 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/redis/go-redis/v9"
-	"github.com/stripe/stripe-go/v76"
-	"github.com/stripe/stripe-go/v76/paymentintent"
-	"github.com/stripe/stripe-go/v76/refund"
 
+	"github.com/kasidit-wansudon/microservices-ecommerce/services/payment-service/internal/gateway"
 	"github.com/kasidit-wansudon/microservices-ecommerce/services/payment-service/internal/model"
 	"github.com/kasidit-wansudon/microservices-ecommerce/services/payment-service/internal/repository"
 )
 
-// PaymentService handles payment business logic with Stripe integration.
+// EventPublisher announces results to the other services.
+type EventPublisher interface {
+	Publish(ctx context.Context, routingKey string, payload any) error
+}
+
+// PaymentEvent is the message on the payment_events exchange. The order and the
+// notification service read it, so the field names are a contract.
+type PaymentEvent struct {
+	PaymentID     string  `json:"paymentId"`
+	OrderID       string  `json:"orderId"`
+	UserID        string  `json:"userId"`
+	CustomerName  string  `json:"customerName"`
+	CustomerEmail string  `json:"customerEmail"`
+	Amount        float64 `json:"amount"` // in major units, e.g. 12.50
+	Currency      string  `json:"currency"`
+	Status        string  `json:"status"`
+	FailureReason string  `json:"failureReason,omitempty"`
+	Timestamp     string  `json:"timestamp"`
+}
+
+// PaymentService handles payment business logic.
 type PaymentService struct {
-	repo        repository.PaymentRepository
-	redisClient *redis.Client
-	stripeReady bool
+	repo      repository.PaymentRepository
+	gateway   gateway.Gateway
+	publisher EventPublisher
 }
 
 // NewPaymentService creates a new PaymentService.
-func NewPaymentService(repo repository.PaymentRepository, redisClient *redis.Client, stripeSecretKey string) *PaymentService {
-	stripeReady := false
-	if stripeSecretKey != "" {
-		stripe.Key = stripeSecretKey
-		stripeReady = true
-		log.Println("Stripe API key configured")
-	} else {
-		log.Println("WARNING: Stripe API key not set - running in fallback mode")
-	}
-
-	return &PaymentService{
-		repo:        repo,
-		redisClient: redisClient,
-		stripeReady: stripeReady,
-	}
+func NewPaymentService(repo repository.PaymentRepository, gw gateway.Gateway, publisher EventPublisher) *PaymentService {
+	return &PaymentService{repo: repo, gateway: gw, publisher: publisher}
 }
 
-// ProcessPayment creates a Stripe PaymentIntent and stores the payment record.
-// It uses idempotency keys to prevent duplicate charges.
+// ProcessPayment charges the customer once per idempotency key. The payment is
+// recorded before the provider is asked, so that a crash in between leaves a
+// trace and a repeated call continues where the first one stopped.
 func (s *PaymentService) ProcessPayment(ctx context.Context, req *model.ProcessPaymentRequest) (*model.ProcessPaymentResponse, error) {
-	// Check idempotency key in Redis first for fast lookup.
-	cachedPaymentID, err := s.redisClient.Get(ctx, idempotencyRedisKey(req.IdempotencyKey)).Result()
-	if err == nil && cachedPaymentID != "" {
-		existing, err := s.repo.GetByID(cachedPaymentID)
-		if err != nil {
-			return nil, fmt.Errorf("failed to fetch cached payment: %w", err)
-		}
-		if existing != nil {
-			return &model.ProcessPaymentResponse{
-				PaymentID:    existing.ID,
-				ClientSecret: "",
-				Status:       existing.Status,
-			}, nil
-		}
+	if req.OrderID == "" || req.UserID == "" || req.IdempotencyKey == "" || req.Amount <= 0 || len(req.Currency) != 3 {
+		return nil, fmt.Errorf("%w: order, user, positive amount, currency and idempotency key are required", model.ErrInvalid)
 	}
 
-	// Check idempotency key in database as fallback.
-	existing, err := s.repo.GetByIdempotencyKey(req.IdempotencyKey)
-	if err != nil {
-		return nil, fmt.Errorf("failed to check idempotency key: %w", err)
-	}
-	if existing != nil {
-		// Cache in Redis for future fast lookups.
-		s.cacheIdempotencyKey(ctx, req.IdempotencyKey, existing.ID)
-		return &model.ProcessPaymentResponse{
-			PaymentID:    existing.ID,
-			ClientSecret: "",
-			Status:       existing.Status,
-		}, nil
-	}
-
-	// Create the payment record.
-	payment := &model.Payment{
+	payment, err := s.repo.CreateOrGet(ctx, &model.Payment{
 		ID:             uuid.New().String(),
 		OrderID:        req.OrderID,
 		UserID:         req.UserID,
 		Amount:         req.Amount,
-		Currency:       req.Currency,
+		Currency:       strings.ToLower(req.Currency),
 		Status:         model.PaymentStatusPending,
 		IdempotencyKey: req.IdempotencyKey,
-	}
-
-	var clientSecret string
-
-	if s.stripeReady {
-		// Create Stripe PaymentIntent.
-		params := &stripe.PaymentIntentParams{
-			Amount:   stripe.Int64(req.Amount),
-			Currency: stripe.String(req.Currency),
-			AutomaticPaymentMethods: &stripe.PaymentIntentAutomaticPaymentMethodsParams{
-				Enabled: stripe.Bool(true),
-			},
-			Metadata: map[string]string{
-				"payment_id": payment.ID,
-				"order_id":   req.OrderID,
-				"user_id":    req.UserID,
-			},
-		}
-		params.IdempotencyKey = stripe.String(req.IdempotencyKey)
-
-		pi, err := paymentintent.New(params)
-		if err != nil {
-			payment.Status = model.PaymentStatusFailed
-			if createErr := s.repo.Create(payment); createErr != nil {
-				log.Printf("failed to store failed payment: %v", createErr)
-			}
-			return nil, fmt.Errorf("failed to create Stripe PaymentIntent: %w", err)
-		}
-
-		payment.StripePaymentIntentID = pi.ID
-		payment.Status = model.PaymentStatusProcessing
-		clientSecret = pi.ClientSecret
-	} else {
-		// Fallback mode without Stripe: simulate a payment intent ID.
-		payment.StripePaymentIntentID = "pi_fallback_" + payment.ID
-		payment.Status = model.PaymentStatusProcessing
-		clientSecret = "fallback_secret_" + payment.ID
-	}
-
-	if err := s.repo.Create(payment); err != nil {
+		CustomerEmail:  req.CustomerEmail,
+		CustomerName:   req.CustomerName,
+	})
+	if err != nil {
 		return nil, fmt.Errorf("failed to store payment: %w", err)
 	}
+	if payment.OrderID != req.OrderID || payment.UserID != req.UserID || payment.Amount != req.Amount {
+		return nil, fmt.Errorf("%w: idempotency key was already used for another payment", model.ErrInvalid)
+	}
 
-	// Cache the idempotency key -> payment ID mapping.
-	s.cacheIdempotencyKey(ctx, req.IdempotencyKey, payment.ID)
+	resp := &model.ProcessPaymentResponse{PaymentID: payment.ID, Status: payment.Status}
+	switch payment.Status {
+	case model.PaymentStatusPending:
+		// New, or an earlier call never got an answer. Go on.
+	case model.PaymentStatusProcessing:
+		// The customer still has to pay and needs the client secret again.
+		intent, err := s.gateway.Get(ctx, payment.StripePaymentIntentID)
+		if err != nil {
+			return nil, err
+		}
+		resp.ClientSecret = intent.ClientSecret
+		return resp, nil
+	default:
+		return resp, nil
+	}
 
-	return &model.ProcessPaymentResponse{
-		PaymentID:    payment.ID,
-		ClientSecret: clientSecret,
-		Status:       payment.Status,
-	}, nil
+	intent, err := s.gateway.Create(ctx, payment, req.PaymentMethodID)
+	if errors.Is(err, model.ErrDeclined) {
+		if _, dbErr := s.repo.Transition(ctx, payment.ID, model.PaymentStatusFailed, "", model.PaymentStatusPending); dbErr != nil {
+			log.Printf("failed to store declined payment %s: %v", payment.ID, dbErr)
+		}
+		return nil, err
+	}
+	if err != nil {
+		return nil, err // outcome unknown: stays pending, a retry or the webhook settles it
+	}
+
+	if _, err := s.repo.Transition(ctx, payment.ID, intent.Status, intent.ID, model.PaymentStatusPending); err != nil {
+		return nil, fmt.Errorf("failed to store payment result: %w", err)
+	}
+	if intent.Status == model.PaymentStatusSucceeded {
+		payment.Status = intent.Status
+		if err := s.publish(ctx, payment, ""); err != nil {
+			log.Printf("payment %s succeeded but the event was not sent: %v", payment.ID, err)
+		}
+	}
+
+	resp.Status = intent.Status
+	resp.ClientSecret = intent.ClientSecret
+	return resp, nil
 }
 
 // GetPayment retrieves a payment by ID.
 func (s *PaymentService) GetPayment(ctx context.Context, id string) (*model.Payment, error) {
-	payment, err := s.repo.GetByID(id)
-	if err != nil {
-		return nil, fmt.Errorf("failed to get payment: %w", err)
-	}
-	return payment, nil
+	return s.repo.GetByID(ctx, id)
 }
 
-// GetPaymentByOrderID retrieves a payment by its associated order ID.
+// GetPaymentByOrderID retrieves the latest payment of an order.
 func (s *PaymentService) GetPaymentByOrderID(ctx context.Context, orderID string) (*model.Payment, error) {
-	payment, err := s.repo.GetByOrderID(orderID)
-	if err != nil {
-		return nil, fmt.Errorf("failed to get payment by order ID: %w", err)
-	}
-	return payment, nil
+	return s.repo.GetByOrderID(ctx, orderID)
 }
 
-// RefundPayment creates a refund for a payment via Stripe.
+// RefundPayment gives money back. Amount 0 means everything that is left, and
+// then it is safe to repeat. A payment that was not completed is cancelled.
 func (s *PaymentService) RefundPayment(ctx context.Context, paymentID string, req *model.RefundRequest) (*model.Refund, error) {
-	payment, err := s.repo.GetByID(paymentID)
+	payment, err := s.repo.GetByID(ctx, paymentID)
 	if err != nil {
-		return nil, fmt.Errorf("failed to get payment: %w", err)
-	}
-	if payment == nil {
-		return nil, fmt.Errorf("payment not found: %s", paymentID)
+		return nil, err
 	}
 
-	if payment.Status != model.PaymentStatusSucceeded && payment.Status != model.PaymentStatusPartiallyRefunded {
-		return nil, fmt.Errorf("payment cannot be refunded in status: %s", payment.Status)
-	}
-
-	refundRecord := &model.Refund{
+	refund := &model.Refund{
 		ID:        uuid.New().String(),
 		PaymentID: paymentID,
 		Amount:    req.Amount,
@@ -177,75 +141,120 @@ func (s *PaymentService) RefundPayment(ctx context.Context, paymentID string, re
 		Status:    model.PaymentStatusPending,
 	}
 
-	if s.stripeReady {
-		params := &stripe.RefundParams{
-			PaymentIntent: stripe.String(payment.StripePaymentIntentID),
-			Amount:        stripe.Int64(req.Amount),
+	switch payment.Status {
+	case model.PaymentStatusPending, model.PaymentStatusProcessing:
+		if payment.StripePaymentIntentID != "" {
+			if err := s.gateway.Cancel(ctx, payment.StripePaymentIntentID); err != nil {
+				return nil, err
+			}
 		}
-		params.AddMetadata("reason", req.Reason)
-		params.AddMetadata("payment_id", paymentID)
-
-		r, err := refund.New(params)
-		if err != nil {
-			return nil, fmt.Errorf("failed to create Stripe refund: %w", err)
+		if _, err := s.repo.Transition(ctx, paymentID, model.PaymentStatusCancelled, "",
+			model.PaymentStatusPending, model.PaymentStatusProcessing); err != nil {
+			return nil, err
 		}
-		refundRecord.StripeRefundID = r.ID
-		refundRecord.Status = string(r.Status)
-	} else {
-		// Fallback mode.
-		refundRecord.StripeRefundID = "re_fallback_" + refundRecord.ID
-		refundRecord.Status = model.PaymentStatusSucceeded
+		refund.Amount, refund.Status = 0, model.PaymentStatusCancelled
+		return refund, nil
+
+	case model.PaymentStatusCancelled, model.PaymentStatusRefunded:
+		if req.Amount == 0 {
+			refund.Status = payment.Status
+			return refund, nil
+		}
+		return nil, fmt.Errorf("%w: nothing left to refund", model.ErrInvalid)
+
+	case model.PaymentStatusSucceeded, model.PaymentStatusPartiallyRefunded:
+		// handled below
+
+	default:
+		return nil, fmt.Errorf("%w: payment cannot be refunded in status %s", model.ErrInvalid, payment.Status)
 	}
 
-	if err := s.repo.CreateRefund(refundRecord); err != nil {
-		return nil, fmt.Errorf("failed to store refund: %w", err)
+	// Record the refund first: this checks the amount under a lock, so two
+	// refunds at the same time cannot give back more than was paid.
+	if err := s.repo.StartRefund(ctx, refund); err != nil {
+		return nil, err
 	}
-
-	// Update payment status.
-	if req.Amount >= payment.Amount {
-		payment.Status = model.PaymentStatusRefunded
-	} else {
-		payment.Status = model.PaymentStatusPartiallyRefunded
+	refundID, gwErr := s.gateway.Refund(ctx, payment.StripePaymentIntentID, refund)
+	refund.StripeRefundID = refundID
+	refund.Status = model.PaymentStatusSucceeded
+	if gwErr != nil {
+		refund.Status = model.PaymentStatusFailed
 	}
-	if err := s.repo.Update(payment); err != nil {
-		return nil, fmt.Errorf("failed to update payment status: %w", err)
+	if err := s.repo.FinishRefund(ctx, refund); err != nil {
+		return nil, fmt.Errorf("failed to store refund %s: %w", refund.ID, err)
 	}
-
-	return refundRecord, nil
+	if gwErr != nil {
+		return nil, gwErr
+	}
+	return refund, nil
 }
 
-// UpdatePaymentStatusByStripeID updates a payment status based on its Stripe PaymentIntent ID.
-// This is used by webhook handlers.
-func (s *PaymentService) UpdatePaymentStatusByStripeID(ctx context.Context, stripePaymentIntentID string, status string) error {
-	// We need to look up the payment by Stripe PI ID. Since the repository
-	// interface uses order ID and payment ID, we use a direct query approach.
-	// In practice, we rely on the webhook handler to locate via metadata or
-	// perform a lookup. Here we search by iterating - in production, add a
-	// repo method for this. For now, update via the payment service layer.
-	return fmt.Errorf("use UpdatePaymentStatus with a known payment instead")
+// MarkSucceeded handles the provider's message that a payment went through. An
+// error means the message has to be delivered again.
+func (s *PaymentService) MarkSucceeded(ctx context.Context, paymentID, intentID string) error {
+	// The customer may try again after a failure, and may have paid in the very
+	// moment the payment was cancelled; the order service then sends it back.
+	return s.settle(ctx, paymentID, intentID, model.PaymentStatusSucceeded, "",
+		model.PaymentStatusPending, model.PaymentStatusProcessing, model.PaymentStatusFailed, model.PaymentStatusCancelled)
 }
 
-// UpdatePaymentStatus updates the status of a known payment.
-func (s *PaymentService) UpdatePaymentStatus(ctx context.Context, payment *model.Payment, status string) error {
-	payment.Status = status
-	return s.repo.Update(payment)
+// MarkFailed handles the provider's message that a payment was refused.
+func (s *PaymentService) MarkFailed(ctx context.Context, paymentID, intentID, reason string) error {
+	return s.settle(ctx, paymentID, intentID, model.PaymentStatusFailed, reason,
+		model.PaymentStatusPending, model.PaymentStatusProcessing)
 }
 
-// GetPaymentByStripeIntentID looks up a payment by the Stripe PaymentIntent ID.
-func (s *PaymentService) GetPaymentByStripeIntentID(stripeIntentID string) (*model.Payment, error) {
-	// Use idempotency key or direct DB query. For simplicity, we scan through
-	// the repository. In production, you'd add a dedicated repo method.
-	// Here we use a fallback approach via the DB directly.
-	return nil, fmt.Errorf("not implemented - use webhook metadata")
-}
-
-func (s *PaymentService) cacheIdempotencyKey(ctx context.Context, key, paymentID string) {
-	err := s.redisClient.Set(ctx, idempotencyRedisKey(key), paymentID, 24*time.Hour).Err()
+func (s *PaymentService) settle(ctx context.Context, paymentID, intentID, status, reason string, from ...string) error {
+	if _, err := s.repo.Transition(ctx, paymentID, status, intentID, from...); err != nil {
+		return err
+	}
+	payment, err := s.repo.GetByID(ctx, paymentID)
+	if errors.Is(err, model.ErrNotFound) {
+		log.Printf("ignoring event for unknown payment %s", paymentID)
+		return nil
+	}
 	if err != nil {
-		log.Printf("WARNING: failed to cache idempotency key: %v", err)
+		return err
 	}
+	if payment.Status != status {
+		log.Printf("ignoring late %q event, payment %s is %s", status, paymentID, payment.Status)
+		return nil
+	}
+	// Publish even if nothing changed: this may be the second delivery because
+	// publishing failed the first time.
+	return s.publish(ctx, payment, reason)
 }
 
-func idempotencyRedisKey(key string) string {
-	return "idempotency:" + key
+// MarkRefunded records a refund the provider reports, for example one that was
+// made by hand in the Stripe dashboard.
+func (s *PaymentService) MarkRefunded(ctx context.Context, intentID string, full bool) error {
+	payment, err := s.repo.GetByIntentID(ctx, intentID)
+	if errors.Is(err, model.ErrNotFound) {
+		log.Printf("ignoring refund of unknown intent %s", intentID)
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	status := model.PaymentStatusPartiallyRefunded
+	if full {
+		status = model.PaymentStatusRefunded
+	}
+	_, err = s.repo.Transition(ctx, payment.ID, status, "", model.PaymentStatusSucceeded, model.PaymentStatusPartiallyRefunded)
+	return err
+}
+
+func (s *PaymentService) publish(ctx context.Context, p *model.Payment, reason string) error {
+	return s.publisher.Publish(ctx, "payment."+p.Status, PaymentEvent{
+		PaymentID:     p.ID,
+		OrderID:       p.OrderID,
+		UserID:        p.UserID,
+		CustomerName:  p.CustomerName,
+		CustomerEmail: p.CustomerEmail,
+		Amount:        float64(p.Amount) / 100,
+		Currency:      strings.ToUpper(p.Currency),
+		Status:        p.Status,
+		FailureReason: reason,
+		Timestamp:     time.Now().UTC().Format(time.RFC3339),
+	})
 }

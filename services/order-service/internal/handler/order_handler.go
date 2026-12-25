@@ -1,6 +1,8 @@
 package handler
 
 import (
+	"errors"
+	"log"
 	"net/http"
 
 	"github.com/gin-gonic/gin"
@@ -21,11 +23,12 @@ func NewOrderHandler(orderService *service.OrderService) *OrderHandler {
 
 // RegisterRoutes attaches the order routes to the provided Gin router group.
 func (h *OrderHandler) RegisterRoutes(rg *gin.RouterGroup) {
-	rg.POST("/orders", h.CreateOrder)
-	rg.GET("/orders/:id", h.GetOrder)
-	rg.GET("/orders", h.ListOrders)
-	rg.PUT("/orders/:id/status", h.UpdateOrderStatus)
-	rg.POST("/orders/:id/cancel", h.CancelOrder)
+	orders := rg.Group("/orders", requireUser)
+	orders.POST("", h.CreateOrder)
+	orders.GET("/:id", h.GetOrder)
+	orders.GET("", h.ListOrders)
+	orders.PUT("/:id/status", requireAdmin, h.UpdateOrderStatus)
+	orders.POST("/:id/cancel", h.CancelOrder)
 }
 
 // CreateOrder handles POST /api/v1/orders
@@ -36,18 +39,13 @@ func (h *OrderHandler) CreateOrder(c *gin.Context) {
 		return
 	}
 
+	req.UserID = c.GetHeader("X-User-ID")
+	req.CustomerEmail = c.GetHeader("X-User-Email")
+
 	order, err := h.orderService.CreateOrder(c.Request.Context(), &req)
 	if err != nil {
-		// If the order was created but the saga failed, return the order with
-		// its cancelled status so the caller knows what happened.
-		if order != nil {
-			c.JSON(http.StatusConflict, gin.H{
-				"error": err.Error(),
-				"order": order,
-			})
-			return
-		}
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		// With an order: it was created, but the saga failed and undid it.
+		respondError(c, err, order)
 		return
 	}
 
@@ -56,32 +54,22 @@ func (h *OrderHandler) CreateOrder(c *gin.Context) {
 
 // GetOrder handles GET /api/v1/orders/:id
 func (h *OrderHandler) GetOrder(c *gin.Context) {
-	id := c.Param("id")
-	if id == "" {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "order id is required"})
-		return
+	if order, ok := h.ownOrder(c); ok {
+		c.JSON(http.StatusOK, order)
 	}
-
-	order, err := h.orderService.GetOrder(c.Request.Context(), id)
-	if err != nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
-		return
-	}
-
-	c.JSON(http.StatusOK, order)
 }
 
-// ListOrders handles GET /api/v1/orders?user_id=...
+// ListOrders handles GET /api/v1/orders. Administrators may ask for another
+// user's orders with ?user_id=...
 func (h *OrderHandler) ListOrders(c *gin.Context) {
-	userID := c.Query("user_id")
-	if userID == "" {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "user_id query parameter is required"})
-		return
+	userID := c.GetHeader("X-User-ID")
+	if other := c.Query("user_id"); other != "" && isAdmin(c) {
+		userID = other
 	}
 
 	orders, err := h.orderService.ListOrders(c.Request.Context(), userID)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		respondError(c, err, nil)
 		return
 	}
 
@@ -91,11 +79,6 @@ func (h *OrderHandler) ListOrders(c *gin.Context) {
 // UpdateOrderStatus handles PUT /api/v1/orders/:id/status
 func (h *OrderHandler) UpdateOrderStatus(c *gin.Context) {
 	id := c.Param("id")
-	if id == "" {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "order id is required"})
-		return
-	}
-
 	var req model.UpdateStatusRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
@@ -103,7 +86,7 @@ func (h *OrderHandler) UpdateOrderStatus(c *gin.Context) {
 	}
 
 	if err := h.orderService.UpdateOrderStatus(c.Request.Context(), id, req.Status); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		respondError(c, err, nil)
 		return
 	}
 
@@ -112,14 +95,12 @@ func (h *OrderHandler) UpdateOrderStatus(c *gin.Context) {
 
 // CancelOrder handles POST /api/v1/orders/:id/cancel
 func (h *OrderHandler) CancelOrder(c *gin.Context) {
-	id := c.Param("id")
-	if id == "" {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "order id is required"})
+	order, ok := h.ownOrder(c)
+	if !ok {
 		return
 	}
-
-	if err := h.orderService.CancelOrder(c.Request.Context(), id); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+	if err := h.orderService.CancelOrder(c.Request.Context(), order.ID); err != nil {
+		respondError(c, err, nil)
 		return
 	}
 
@@ -132,4 +113,55 @@ func HealthCheck(c *gin.Context) {
 		"status":  "healthy",
 		"service": "order-service",
 	})
+}
+
+// ownOrder loads the order if it belongs to the caller. An order of somebody
+// else looks the same as one that does not exist.
+func (h *OrderHandler) ownOrder(c *gin.Context) (*model.Order, bool) {
+	order, err := h.orderService.GetOrder(c.Request.Context(), c.Param("id"))
+	if err == nil && !isAdmin(c) && order.UserID != c.GetHeader("X-User-ID") {
+		err = model.ErrNotFound
+	}
+	if err != nil {
+		respondError(c, err, nil)
+		return nil, false
+	}
+	return order, true
+}
+
+// The API gateway takes these headers from the verified token and removes any
+// X-User-* header a client sends itself.
+func requireUser(c *gin.Context) {
+	if c.GetHeader("X-User-ID") == "" {
+		c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "authentication required"})
+	}
+}
+
+func requireAdmin(c *gin.Context) {
+	if !isAdmin(c) {
+		c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "administrator role required"})
+	}
+}
+
+func isAdmin(c *gin.Context) bool { return c.GetHeader("X-User-Role") == "admin" }
+
+// respondError maps an error to the matching HTTP status. Internal details go to
+// the log, not to the client.
+func respondError(c *gin.Context, err error, order *model.Order) {
+	status, message := http.StatusInternalServerError, "internal server error"
+	switch {
+	case errors.Is(err, model.ErrInvalid):
+		status, message = http.StatusBadRequest, err.Error()
+	case errors.Is(err, model.ErrNotFound):
+		status, message = http.StatusNotFound, err.Error()
+	case errors.Is(err, model.ErrRejected), errors.Is(err, model.ErrConflict):
+		status, message = http.StatusConflict, err.Error()
+	default:
+		log.Printf("%s %s: %v", c.Request.Method, c.Request.URL.Path, err)
+	}
+	body := gin.H{"error": message}
+	if order != nil {
+		body["order"] = order
+	}
+	c.JSON(status, body)
 }

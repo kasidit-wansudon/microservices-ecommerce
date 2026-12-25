@@ -1,4 +1,4 @@
-FROM golang:1.22-alpine AS builder
+FROM golang:1.26-alpine AS builder
 
 RUN apk add --no-cache git
 
@@ -13,9 +13,12 @@ RUN CGO_ENABLED=0 GOOS=linux go build -o /order-service ./cmd/main.go
 
 # ---
 
-FROM alpine:3.19
+FROM alpine:3.22
 
 RUN apk add --no-cache ca-certificates tzdata
+
+RUN adduser -D -g '' appuser
+USER appuser
 
 WORKDIR /app
 

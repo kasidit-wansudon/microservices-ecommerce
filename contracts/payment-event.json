@@ -1,0 +1,12 @@
+{
+  "paymentId": "5a1f3c1e-0000-4000-8000-000000000002",
+  "orderId": "5a1f3c1e-0000-4000-8000-000000000001",
+  "userId": "u1",
+  "customerName": "Ana",
+  "customerEmail": "ana@example.com",
+  "amount": 32.99,
+  "currency": "USD",
+  "status": "failed",
+  "failureReason": "Your card was declined.",
+  "timestamp": "2026-03-12T10:00:00Z"
+}

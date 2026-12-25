@@ -1,3 +1,5 @@
+import { escapeHtml } from './escape';
+
 export interface OrderConfirmationData {
   orderId: string;
   customerName: string;
@@ -22,7 +24,8 @@ export interface OrderConfirmationData {
   orderDate: string;
 }
 
-export function renderOrderConfirmation(data: OrderConfirmationData): string {
+export function renderOrderConfirmation(unsafe: OrderConfirmationData): string {
+  const data = escapeHtml(unsafe);
   const itemRows = data.items
     .map(
       (item) => `

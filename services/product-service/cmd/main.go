@@ -12,8 +12,6 @@ import (
 
 	"github.com/gin-gonic/gin"
 	_ "github.com/lib/pq"
-	"github.com/olivere/elastic/v7"
-	"github.com/redis/go-redis/v9"
 
 	"github.com/kasidit-wansudon/microservices-ecommerce/services/product-service/internal/config"
 	grpcserver "github.com/kasidit-wansudon/microservices-ecommerce/services/product-service/internal/grpc"
@@ -37,23 +35,6 @@ func main() {
 	}
 	defer db.Close()
 	log.Println("Connected to PostgreSQL")
-
-	// Set up Redis connection (optional, with graceful fallback)
-	rdb := setupRedis(cfg.RedisURL)
-	if rdb != nil {
-		defer rdb.Close()
-		log.Println("Connected to Redis")
-	} else {
-		log.Println("Redis not available, continuing without cache")
-	}
-
-	// Set up Elasticsearch client (optional, with graceful fallback)
-	esClient := setupElasticsearch(cfg.ElasticsearchURL)
-	if esClient != nil {
-		log.Println("Connected to Elasticsearch")
-	} else {
-		log.Println("Elasticsearch not available, continuing without search indexing")
-	}
 
 	// Initialize repository
 	repo, err := repository.NewPostgresProductRepository(db)
@@ -144,37 +125,4 @@ func setupPostgres(databaseURL string) (*sql.DB, error) {
 		return nil, err
 	}
 	return db, nil
-}
-
-func setupRedis(redisURL string) *redis.Client {
-	opts, err := redis.ParseURL(redisURL)
-	if err != nil {
-		log.Printf("Failed to parse Redis URL: %v", err)
-		return nil
-	}
-
-	rdb := redis.NewClient(opts)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	if err := rdb.Ping(ctx).Err(); err != nil {
-		log.Printf("Failed to connect to Redis: %v", err)
-		return nil
-	}
-	return rdb
-}
-
-func setupElasticsearch(elasticsearchURL string) *elastic.Client {
-	client, err := elastic.NewClient(
-		elastic.SetURL(elasticsearchURL),
-		elastic.SetSniff(false),
-		elastic.SetHealthcheck(true),
-		elastic.SetHealthcheckTimeout(5*time.Second),
-	)
-	if err != nil {
-		log.Printf("Failed to connect to Elasticsearch: %v", err)
-		return nil
-	}
-	return client
 }

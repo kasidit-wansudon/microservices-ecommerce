@@ -22,26 +22,13 @@ app.get('/health', (_req: Request, res: Response) => {
 
 // Readiness check endpoint
 app.get('/ready', (_req: Request, res: Response) => {
-  res.status(200).json({
-    status: 'ready',
+  const ready = orderConsumer.isReady && paymentConsumer.isReady;
+  res.status(ready ? 200 : 503).json({
+    status: ready ? 'ready' : 'waiting for RabbitMQ',
     service: 'notification-service',
     timestamp: new Date().toISOString(),
   });
 });
-
-async function startConsumers(): Promise<void> {
-  logger.info('Starting RabbitMQ consumers...');
-
-  try {
-    await Promise.all([orderConsumer.start(), paymentConsumer.start()]);
-    logger.info('All consumers started successfully');
-  } catch (error) {
-    logger.error('Failed to start consumers', {
-      error: error instanceof Error ? error.message : String(error),
-    });
-    // Consumers have internal reconnection logic, so we log but do not exit
-  }
-}
 
 async function startServer(): Promise<void> {
   return new Promise((resolve) => {
@@ -96,7 +83,8 @@ async function main(): Promise<void> {
   });
 
   await startServer();
-  await startConsumers();
+  // Returns only once RabbitMQ is there; until then /ready answers 503.
+  await Promise.all([orderConsumer.start(), paymentConsumer.start()]);
 
   logger.info('Notification service is fully operational');
 }

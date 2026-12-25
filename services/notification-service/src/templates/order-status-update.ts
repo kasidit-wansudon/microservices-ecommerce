@@ -1,3 +1,5 @@
+import { escapeHtml } from './escape';
+
 export interface OrderStatusUpdateData {
   orderId: string;
   customerName: string;
@@ -34,7 +36,8 @@ function getStatusIcon(status: string): string {
   return icons[status.toLowerCase()] || '&#128276;'; // bell default
 }
 
-export function renderOrderStatusUpdate(data: OrderStatusUpdateData): string {
+export function renderOrderStatusUpdate(unsafe: OrderStatusUpdateData): string {
+  const data = escapeHtml(unsafe);
   const colors = getStatusColor(data.newStatus);
   const icon = getStatusIcon(data.newStatus);
 

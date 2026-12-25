@@ -1,22 +1,33 @@
 package repository
 
 import (
+	"context"
 	"database/sql"
+	"errors"
 	"fmt"
-	"time"
 
-	"github.com/google/uuid"
+	"github.com/lib/pq"
+
 	"github.com/kasidit-wansudon/microservices-ecommerce/services/payment-service/internal/model"
 )
 
-// PaymentRepository defines the interface for payment data persistence.
+// PaymentRepository defines the interface for payment data persistence. Lookups
+// return model.ErrNotFound if there is no such payment.
 type PaymentRepository interface {
-	Create(payment *model.Payment) error
-	GetByID(id string) (*model.Payment, error)
-	GetByOrderID(orderID string) (*model.Payment, error)
-	Update(payment *model.Payment) error
-	GetByIdempotencyKey(key string) (*model.Payment, error)
-	CreateRefund(refund *model.Refund) error
+	// CreateOrGet stores the payment, or returns the one that already uses its
+	// idempotency key.
+	CreateOrGet(ctx context.Context, payment *model.Payment) (*model.Payment, error)
+	GetByID(ctx context.Context, id string) (*model.Payment, error)
+	GetByOrderID(ctx context.Context, orderID string) (*model.Payment, error)
+	GetByIntentID(ctx context.Context, intentID string) (*model.Payment, error)
+	// Transition changes the status if the current one is in from, and reports
+	// whether it did. A non-empty intentID is stored as well.
+	Transition(ctx context.Context, id, to, intentID string, from ...string) (bool, error)
+	// StartRefund records a refund if that much money is left; amount 0 is
+	// replaced by everything that is left.
+	StartRefund(ctx context.Context, refund *model.Refund) error
+	// FinishRefund stores the outcome and updates the payment's status.
+	FinishRefund(ctx context.Context, refund *model.Refund) error
 }
 
 // PostgresPaymentRepository is the PostgreSQL implementation of PaymentRepository.
@@ -34,7 +45,7 @@ func NewPostgresPaymentRepository(db *sql.DB) (*PostgresPaymentRepository, error
 }
 
 func (r *PostgresPaymentRepository) initTables() error {
-	paymentsTable := `
+	_, err := r.db.Exec(`
 	CREATE TABLE IF NOT EXISTS payments (
 		id VARCHAR(36) PRIMARY KEY,
 		order_id VARCHAR(36) NOT NULL,
@@ -47,12 +58,11 @@ func (r *PostgresPaymentRepository) initTables() error {
 		created_at TIMESTAMP NOT NULL DEFAULT NOW(),
 		updated_at TIMESTAMP NOT NULL DEFAULT NOW()
 	);
+	ALTER TABLE payments ADD COLUMN IF NOT EXISTS customer_email VARCHAR(255) NOT NULL DEFAULT '';
+	ALTER TABLE payments ADD COLUMN IF NOT EXISTS customer_name VARCHAR(255) NOT NULL DEFAULT '';
 	CREATE INDEX IF NOT EXISTS idx_payments_order_id ON payments(order_id);
-	CREATE INDEX IF NOT EXISTS idx_payments_idempotency_key ON payments(idempotency_key);
 	CREATE INDEX IF NOT EXISTS idx_payments_stripe_pi ON payments(stripe_payment_intent_id);
-	`
 
-	refundsTable := `
 	CREATE TABLE IF NOT EXISTS refunds (
 		id VARCHAR(36) PRIMARY KEY,
 		payment_id VARCHAR(36) NOT NULL REFERENCES payments(id),
@@ -62,183 +72,133 @@ func (r *PostgresPaymentRepository) initTables() error {
 		stripe_refund_id VARCHAR(255) DEFAULT '',
 		created_at TIMESTAMP NOT NULL DEFAULT NOW()
 	);
-	CREATE INDEX IF NOT EXISTS idx_refunds_payment_id ON refunds(payment_id);
-	`
-
-	if _, err := r.db.Exec(paymentsTable); err != nil {
-		return fmt.Errorf("failed to create payments table: %w", err)
-	}
-	if _, err := r.db.Exec(refundsTable); err != nil {
-		return fmt.Errorf("failed to create refunds table: %w", err)
-	}
-	return nil
+	CREATE INDEX IF NOT EXISTS idx_refunds_payment_id ON refunds(payment_id);`)
+	return err
 }
 
-// Create inserts a new payment record.
-func (r *PostgresPaymentRepository) Create(payment *model.Payment) error {
-	if payment.ID == "" {
-		payment.ID = uuid.New().String()
+// CreateOrGet implements PaymentRepository.
+func (r *PostgresPaymentRepository) CreateOrGet(ctx context.Context, p *model.Payment) (*model.Payment, error) {
+	_, err := r.db.ExecContext(ctx, `
+		INSERT INTO payments (id, order_id, user_id, amount, currency, status, idempotency_key, customer_email, customer_name)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+		ON CONFLICT (idempotency_key) DO NOTHING`,
+		p.ID, p.OrderID, p.UserID, p.Amount, p.Currency, p.Status, p.IdempotencyKey, p.CustomerEmail, p.CustomerName)
+	if err != nil {
+		return nil, err
 	}
-	now := time.Now()
-	payment.CreatedAt = now
-	payment.UpdatedAt = now
-
-	query := `
-		INSERT INTO payments (id, order_id, user_id, amount, currency, status, stripe_payment_intent_id, idempotency_key, created_at, updated_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-	`
-	_, err := r.db.Exec(query,
-		payment.ID,
-		payment.OrderID,
-		payment.UserID,
-		payment.Amount,
-		payment.Currency,
-		payment.Status,
-		payment.StripePaymentIntentID,
-		payment.IdempotencyKey,
-		payment.CreatedAt,
-		payment.UpdatedAt,
-	)
-	return err
+	return r.get(ctx, "WHERE idempotency_key = $1", p.IdempotencyKey)
 }
 
 // GetByID retrieves a payment by its ID.
-func (r *PostgresPaymentRepository) GetByID(id string) (*model.Payment, error) {
-	query := `
-		SELECT id, order_id, user_id, amount, currency, status, stripe_payment_intent_id, idempotency_key, created_at, updated_at
-		FROM payments WHERE id = $1
-	`
-	payment := &model.Payment{}
-	err := r.db.QueryRow(query, id).Scan(
-		&payment.ID,
-		&payment.OrderID,
-		&payment.UserID,
-		&payment.Amount,
-		&payment.Currency,
-		&payment.Status,
-		&payment.StripePaymentIntentID,
-		&payment.IdempotencyKey,
-		&payment.CreatedAt,
-		&payment.UpdatedAt,
-	)
-	if err == sql.ErrNoRows {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	return payment, nil
+func (r *PostgresPaymentRepository) GetByID(ctx context.Context, id string) (*model.Payment, error) {
+	return r.get(ctx, "WHERE id = $1", id)
 }
 
-// GetByOrderID retrieves a payment by the associated order ID.
-func (r *PostgresPaymentRepository) GetByOrderID(orderID string) (*model.Payment, error) {
-	query := `
-		SELECT id, order_id, user_id, amount, currency, status, stripe_payment_intent_id, idempotency_key, created_at, updated_at
-		FROM payments WHERE order_id = $1
-		ORDER BY created_at DESC LIMIT 1
-	`
-	payment := &model.Payment{}
-	err := r.db.QueryRow(query, orderID).Scan(
-		&payment.ID,
-		&payment.OrderID,
-		&payment.UserID,
-		&payment.Amount,
-		&payment.Currency,
-		&payment.Status,
-		&payment.StripePaymentIntentID,
-		&payment.IdempotencyKey,
-		&payment.CreatedAt,
-		&payment.UpdatedAt,
-	)
-	if err == sql.ErrNoRows {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	return payment, nil
+// GetByOrderID retrieves the latest payment of an order.
+func (r *PostgresPaymentRepository) GetByOrderID(ctx context.Context, orderID string) (*model.Payment, error) {
+	return r.get(ctx, "WHERE order_id = $1 ORDER BY created_at DESC LIMIT 1", orderID)
 }
 
-// Update modifies an existing payment record.
-func (r *PostgresPaymentRepository) Update(payment *model.Payment) error {
-	payment.UpdatedAt = time.Now()
-	query := `
+// GetByIntentID retrieves a payment by the ID the provider gave it.
+func (r *PostgresPaymentRepository) GetByIntentID(ctx context.Context, intentID string) (*model.Payment, error) {
+	if intentID == "" {
+		return nil, model.ErrNotFound
+	}
+	return r.get(ctx, "WHERE stripe_payment_intent_id = $1", intentID)
+}
+
+func (r *PostgresPaymentRepository) get(ctx context.Context, where string, arg any) (*model.Payment, error) {
+	p := &model.Payment{}
+	err := r.db.QueryRowContext(ctx, `
+		SELECT id, order_id, user_id, amount, currency, status, COALESCE(stripe_payment_intent_id, ''),
+		       idempotency_key, customer_email, customer_name, created_at, updated_at
+		FROM payments `+where, arg).Scan(
+		&p.ID, &p.OrderID, &p.UserID, &p.Amount, &p.Currency, &p.Status, &p.StripePaymentIntentID,
+		&p.IdempotencyKey, &p.CustomerEmail, &p.CustomerName, &p.CreatedAt, &p.UpdatedAt,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, model.ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("query payment: %w", err)
+	}
+	return p, nil
+}
+
+// Transition implements PaymentRepository.
+func (r *PostgresPaymentRepository) Transition(ctx context.Context, id, to, intentID string, from ...string) (bool, error) {
+	result, err := r.db.ExecContext(ctx, `
 		UPDATE payments
-		SET order_id = $2, user_id = $3, amount = $4, currency = $5, status = $6,
-		    stripe_payment_intent_id = $7, idempotency_key = $8, updated_at = $9
-		WHERE id = $1
-	`
-	result, err := r.db.Exec(query,
-		payment.ID,
-		payment.OrderID,
-		payment.UserID,
-		payment.Amount,
-		payment.Currency,
-		payment.Status,
-		payment.StripePaymentIntentID,
-		payment.IdempotencyKey,
-		payment.UpdatedAt,
-	)
+		SET status = $2, updated_at = NOW(),
+		    stripe_payment_intent_id = CASE WHEN $3 = '' THEN stripe_payment_intent_id ELSE $3 END
+		WHERE id = $1 AND status = ANY($4)`, id, to, intentID, pq.Array(from))
+	if err != nil {
+		return false, fmt.Errorf("update payment status: %w", err)
+	}
+	n, err := result.RowsAffected()
+	return n > 0, err
+}
+
+// StartRefund implements PaymentRepository.
+func (r *PostgresPaymentRepository) StartRefund(ctx context.Context, refund *model.Refund) error {
+	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
-	rows, err := result.RowsAffected()
+	defer tx.Rollback()
+
+	var left int64
+	if err := tx.QueryRowContext(ctx, `SELECT amount FROM payments WHERE id = $1 FOR UPDATE`, refund.PaymentID).Scan(&left); err != nil {
+		return fmt.Errorf("lock payment: %w", err)
+	}
+	var refunded int64
+	if err := tx.QueryRowContext(ctx, `
+		SELECT COALESCE(SUM(amount), 0) FROM refunds WHERE payment_id = $1 AND status <> $2`,
+		refund.PaymentID, model.PaymentStatusFailed).Scan(&refunded); err != nil {
+		return fmt.Errorf("sum refunds: %w", err)
+	}
+	left -= refunded
+
+	if refund.Amount == 0 {
+		refund.Amount = left
+	}
+	if refund.Amount <= 0 || refund.Amount > left {
+		return fmt.Errorf("%w: only %d is left to refund", model.ErrInvalid, left)
+	}
+	if err := tx.QueryRowContext(ctx, `
+		INSERT INTO refunds (id, payment_id, amount, reason, status) VALUES ($1, $2, $3, $4, $5)
+		RETURNING created_at`,
+		refund.ID, refund.PaymentID, refund.Amount, refund.Reason, refund.Status).Scan(&refund.CreatedAt); err != nil {
+		return fmt.Errorf("store refund: %w", err)
+	}
+	return tx.Commit()
+}
+
+// FinishRefund implements PaymentRepository.
+func (r *PostgresPaymentRepository) FinishRefund(ctx context.Context, refund *model.Refund) error {
+	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
-	if rows == 0 {
-		return fmt.Errorf("payment not found: %s", payment.ID)
-	}
-	return nil
-}
+	defer tx.Rollback()
 
-// GetByIdempotencyKey retrieves a payment by its idempotency key.
-func (r *PostgresPaymentRepository) GetByIdempotencyKey(key string) (*model.Payment, error) {
-	query := `
-		SELECT id, order_id, user_id, amount, currency, status, stripe_payment_intent_id, idempotency_key, created_at, updated_at
-		FROM payments WHERE idempotency_key = $1
-	`
-	payment := &model.Payment{}
-	err := r.db.QueryRow(query, key).Scan(
-		&payment.ID,
-		&payment.OrderID,
-		&payment.UserID,
-		&payment.Amount,
-		&payment.Currency,
-		&payment.Status,
-		&payment.StripePaymentIntentID,
-		&payment.IdempotencyKey,
-		&payment.CreatedAt,
-		&payment.UpdatedAt,
-	)
-	if err == sql.ErrNoRows {
-		return nil, nil
+	// Same lock as StartRefund, so that the sum below is final.
+	if _, err := tx.ExecContext(ctx, `SELECT 1 FROM payments WHERE id = $1 FOR UPDATE`, refund.PaymentID); err != nil {
+		return err
 	}
-	if err != nil {
-		return nil, err
+	if _, err := tx.ExecContext(ctx, `UPDATE refunds SET status = $2, stripe_refund_id = $3 WHERE id = $1`,
+		refund.ID, refund.Status, refund.StripeRefundID); err != nil {
+		return err
 	}
-	return payment, nil
-}
-
-// CreateRefund inserts a new refund record.
-func (r *PostgresPaymentRepository) CreateRefund(refund *model.Refund) error {
-	if refund.ID == "" {
-		refund.ID = uuid.New().String()
+	if refund.Status == model.PaymentStatusSucceeded {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE payments p SET updated_at = NOW(), status = CASE
+				WHEN (SELECT SUM(amount) FROM refunds WHERE payment_id = p.id AND status = $2) >= p.amount THEN $3
+				ELSE $4 END
+			WHERE id = $1`,
+			refund.PaymentID, model.PaymentStatusSucceeded, model.PaymentStatusRefunded, model.PaymentStatusPartiallyRefunded); err != nil {
+			return err
+		}
 	}
-	refund.CreatedAt = time.Now()
-
-	query := `
-		INSERT INTO refunds (id, payment_id, amount, reason, status, stripe_refund_id, created_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7)
-	`
-	_, err := r.db.Exec(query,
-		refund.ID,
-		refund.PaymentID,
-		refund.Amount,
-		refund.Reason,
-		refund.Status,
-		refund.StripeRefundID,
-		refund.CreatedAt,
-	)
-	return err
+	return tx.Commit()
 }

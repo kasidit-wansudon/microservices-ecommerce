@@ -3,11 +3,11 @@
 # =============================================================
 
 .PHONY: build-all test-all docker-build-all docker-push-all \
-        k8s-deploy k8s-delete helm-install helm-upgrade \
+        k8s-deploy k8s-delete helm-install \
         proto-generate lint clean up down help
 
 # Variables
-DOCKER_REGISTRY ?= ghcr.io
+# The names the Kubernetes files use. To push: make docker-push-all IMAGE_PREFIX=ghcr.io/<you>
 IMAGE_PREFIX ?= ecommerce
 IMAGE_TAG ?= latest
 K8S_NAMESPACE ?= ecommerce
@@ -41,7 +41,7 @@ build-go:
 build-node:
 	@for svc in $(NODE_SERVICES); do \
 		echo "$(YELLOW)Building $$svc...$(NC)"; \
-		cd $$svc && npm run build && cd - > /dev/null || exit 1; \
+		cd $$svc && npm ci && npm run build && cd - > /dev/null || exit 1; \
 	done
 
 # =============================================================
@@ -61,7 +61,7 @@ test-go:
 test-node:
 	@for svc in $(NODE_SERVICES); do \
 		echo "$(YELLOW)Testing $$svc...$(NC)"; \
-		cd $$svc && npm test && cd - > /dev/null || exit 1; \
+		cd $$svc && npm ci && npm test && cd - > /dev/null || exit 1; \
 	done
 
 # =============================================================
@@ -70,25 +70,16 @@ test-node:
 
 ## docker-build-all: Build all Docker images
 docker-build-all:
-	@echo "$(YELLOW)Building Docker images...$(NC)"
-	docker build -t $(DOCKER_REGISTRY)/$(IMAGE_PREFIX)/api-gateway:$(IMAGE_TAG) ./api-gateway
-	docker build -t $(DOCKER_REGISTRY)/$(IMAGE_PREFIX)/product-service:$(IMAGE_TAG) ./services/product-service
-	docker build -t $(DOCKER_REGISTRY)/$(IMAGE_PREFIX)/order-service:$(IMAGE_TAG) ./services/order-service
-	docker build -t $(DOCKER_REGISTRY)/$(IMAGE_PREFIX)/payment-service:$(IMAGE_TAG) ./services/payment-service
-	docker build -t $(DOCKER_REGISTRY)/$(IMAGE_PREFIX)/user-service:$(IMAGE_TAG) ./services/user-service
-	docker build -t $(DOCKER_REGISTRY)/$(IMAGE_PREFIX)/notification-service:$(IMAGE_TAG) ./services/notification-service
-	@echo "$(GREEN)All Docker images built successfully$(NC)"
+	@for svc in $(ALL_SERVICES); do \
+		echo "$(YELLOW)Building $$svc...$(NC)"; \
+		docker build -t $(IMAGE_PREFIX)/$$(basename $$svc):$(IMAGE_TAG) $$svc || exit 1; \
+	done
 
 ## docker-push-all: Push all Docker images
 docker-push-all:
-	@echo "$(YELLOW)Pushing Docker images...$(NC)"
-	docker push $(DOCKER_REGISTRY)/$(IMAGE_PREFIX)/api-gateway:$(IMAGE_TAG)
-	docker push $(DOCKER_REGISTRY)/$(IMAGE_PREFIX)/product-service:$(IMAGE_TAG)
-	docker push $(DOCKER_REGISTRY)/$(IMAGE_PREFIX)/order-service:$(IMAGE_TAG)
-	docker push $(DOCKER_REGISTRY)/$(IMAGE_PREFIX)/payment-service:$(IMAGE_TAG)
-	docker push $(DOCKER_REGISTRY)/$(IMAGE_PREFIX)/user-service:$(IMAGE_TAG)
-	docker push $(DOCKER_REGISTRY)/$(IMAGE_PREFIX)/notification-service:$(IMAGE_TAG)
-	@echo "$(GREEN)All Docker images pushed successfully$(NC)"
+	@for svc in $(ALL_SERVICES); do \
+		docker push $(IMAGE_PREFIX)/$$(basename $$svc):$(IMAGE_TAG) || exit 1; \
+	done
 
 # =============================================================
 # Kubernetes
@@ -98,10 +89,15 @@ docker-push-all:
 k8s-deploy:
 	@echo "$(YELLOW)Deploying to Kubernetes...$(NC)"
 	kubectl apply -f k8s/base/namespace.yaml
+	@kubectl get secret ecommerce-secrets -n $(K8S_NAMESPACE) > /dev/null 2>&1 || kubectl create secret generic ecommerce-secrets \
+		-n $(K8S_NAMESPACE) \
+		--from-literal=jwt-secret=$$(openssl rand -hex 32) \
+		--from-literal=jwt-refresh-secret=$$(openssl rand -hex 32) \
+		--from-literal=admin-email=admin@example.com \
+		--from-literal=admin-password=$$(openssl rand -hex 12)
 	kubectl apply -f k8s/base/postgres.yaml
 	kubectl apply -f k8s/base/redis.yaml
 	kubectl apply -f k8s/base/rabbitmq.yaml
-	kubectl apply -f k8s/base/elasticsearch.yaml
 	@echo "$(YELLOW)Waiting for infrastructure to be ready...$(NC)"
 	kubectl wait --for=condition=ready pod -l app=postgres -n $(K8S_NAMESPACE) --timeout=120s || true
 	kubectl wait --for=condition=ready pod -l app=redis -n $(K8S_NAMESPACE) --timeout=60s || true
@@ -125,7 +121,6 @@ k8s-delete:
 	kubectl delete -f k8s/base/payment-service.yaml --ignore-not-found
 	kubectl delete -f k8s/base/order-service.yaml --ignore-not-found
 	kubectl delete -f k8s/base/product-service.yaml --ignore-not-found
-	kubectl delete -f k8s/base/elasticsearch.yaml --ignore-not-found
 	kubectl delete -f k8s/base/rabbitmq.yaml --ignore-not-found
 	kubectl delete -f k8s/base/redis.yaml --ignore-not-found
 	kubectl delete -f k8s/base/postgres.yaml --ignore-not-found
@@ -136,36 +131,37 @@ k8s-delete:
 # Helm
 # =============================================================
 
-## helm-install: Install Helm chart
+## helm-install: Install or upgrade the Helm chart; put secrets in HELM_VALUES
+HELM_VALUES ?= values.local.yaml
 helm-install:
-	@echo "$(YELLOW)Installing Helm chart...$(NC)"
-	helm install $(HELM_RELEASE) $(HELM_CHART) \
-		--namespace $(K8S_NAMESPACE) \
-		--create-namespace \
-		--wait --timeout 5m
-	@echo "$(GREEN)Helm chart installed successfully$(NC)"
-
-## helm-upgrade: Upgrade Helm chart
-helm-upgrade:
-	@echo "$(YELLOW)Upgrading Helm chart...$(NC)"
-	helm upgrade $(HELM_RELEASE) $(HELM_CHART) \
-		--namespace $(K8S_NAMESPACE) \
-		--wait --timeout 5m
-	@echo "$(GREEN)Helm chart upgraded successfully$(NC)"
+	helm upgrade --install $(HELM_RELEASE) $(HELM_CHART) \
+		--namespace $(K8S_NAMESPACE) --create-namespace \
+		--values $(HELM_VALUES) --wait --timeout 5m
 
 # =============================================================
 # Protobuf
 # =============================================================
 
-## proto-generate: Generate protobuf code
+## proto-generate: Generate protobuf code (needs protoc, protoc-gen-go, protoc-gen-go-grpc)
+MODULE := github.com/kasidit-wansudon/microservices-ecommerce/services
+
+# $(call gen-proto,<service>,<proto name>)
+define gen-proto
+	@mkdir -p services/$(1)/internal/pb/$(2)pb
+	protoc -I proto \
+		--go_out=services/$(1)/internal/pb/$(2)pb --go_opt=paths=source_relative \
+		"--go_opt=M$(2).proto=$(MODULE)/$(1)/internal/pb/$(2)pb;$(2)pb" \
+		--go-grpc_out=services/$(1)/internal/pb/$(2)pb --go-grpc_opt=paths=source_relative \
+		"--go-grpc_opt=M$(2).proto=$(MODULE)/$(1)/internal/pb/$(2)pb;$(2)pb" \
+		proto/$(2).proto
+endef
+
 proto-generate:
-	@echo "$(YELLOW)Generating protobuf code...$(NC)"
-	@for proto_file in proto/*.proto; do \
-		echo "Generating code for $$proto_file"; \
-		protoc --go_out=. --go_opt=paths=source_relative \
-			--go-grpc_out=. --go-grpc_opt=paths=source_relative \
-			$$proto_file; \
-	done
+	$(call gen-proto,product-service,product)
+	$(call gen-proto,payment-service,payment)
+	$(call gen-proto,order-service,order)
+	$(call gen-proto,order-service,product)
+	$(call gen-proto,order-service,payment)
 	@echo "$(GREEN)Protobuf generation complete$(NC)"
 
 # =============================================================
@@ -179,13 +175,13 @@ lint: lint-go lint-node
 lint-go:
 	@for svc in $(GO_SERVICES); do \
 		echo "$(YELLOW)Linting $$svc...$(NC)"; \
-		cd $$svc && golangci-lint run ./... && cd - > /dev/null || exit 1; \
+		(cd $$svc && go vet ./... && test -z "$$(gofmt -l . | tee /dev/stderr)") || exit 1; \
 	done
 
 lint-node:
 	@for svc in $(NODE_SERVICES); do \
-		echo "$(YELLOW)Linting $$svc...$(NC)"; \
-		cd $$svc && npx eslint . --ext .ts,.js && cd - > /dev/null || exit 1; \
+		echo "$(YELLOW)Checking $$svc...$(NC)"; \
+		(cd $$svc && npx tsc --noEmit) || exit 1; \
 	done
 
 # =============================================================
@@ -209,12 +205,12 @@ clean:
 
 ## up: docker-compose up
 up:
-	docker compose up -d --build
+	docker compose up -d --build --wait
 	@echo "$(GREEN)All services are up$(NC)"
 
-## down: docker-compose down
+## down: Stop everything; the databases are kept
 down:
-	docker compose down -v
+	docker compose down
 	@echo "$(GREEN)All services are down$(NC)"
 
 # =============================================================

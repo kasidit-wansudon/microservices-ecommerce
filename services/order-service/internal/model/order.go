@@ -1,31 +1,45 @@
 package model
 
 import (
+	"errors"
 	"time"
 )
 
+// Errors the outer layers translate into HTTP status codes.
+var (
+	ErrInvalid  = errors.New("invalid request")
+	ErrNotFound = errors.New("order not found")
+	// ErrRejected means another service refused for a reason the customer may
+	// know, such as missing stock or a declined card.
+	ErrRejected = errors.New("rejected")
+	// ErrConflict means the order is not in a status that allows the action.
+	ErrConflict = errors.New("not possible in the current status")
+)
+
+// Currency is the only currency the shop sells in.
+const Currency = "usd"
+
 // Order status constants.
 const (
-	OrderStatusPending           = "pending"
-	OrderStatusConfirmed         = "confirmed"
-	OrderStatusPaymentProcessing = "payment_processing"
-	OrderStatusPaid              = "paid"
+	OrderStatusPending           = "pending"            // the saga is running
+	OrderStatusPaymentProcessing = "payment_processing" // waiting for the customer to finish paying
+	OrderStatusConfirmed         = "confirmed"          // paid and reserved
 	OrderStatusShipping          = "shipping"
 	OrderStatusDelivered         = "delivered"
 	OrderStatusCancelled         = "cancelled"
-	OrderStatusRefunded          = "refunded"
 )
 
 // ShippingAddress represents a delivery address for an order.
 type ShippingAddress struct {
-	Street  string `json:"street"`
-	City    string `json:"city"`
+	Street  string `json:"street" binding:"required"`
+	City    string `json:"city" binding:"required"`
 	State   string `json:"state"`
-	ZipCode string `json:"zip_code"`
-	Country string `json:"country"`
+	ZipCode string `json:"zip_code" binding:"required"`
+	Country string `json:"country" binding:"required"`
 }
 
-// OrderItem represents a single line item in an order.
+// OrderItem represents a single line item in an order. Name and price are
+// copied from the catalogue when the order is created.
 type OrderItem struct {
 	ProductID   string  `json:"product_id"`
 	ProductName string  `json:"product_name"`
@@ -38,6 +52,8 @@ type OrderItem struct {
 type Order struct {
 	ID              string          `json:"id"`
 	UserID          string          `json:"user_id"`
+	CustomerName    string          `json:"customer_name"`
+	CustomerEmail   string          `json:"customer_email"`
 	Items           []OrderItem     `json:"items"`
 	TotalAmount     float64         `json:"total_amount"`
 	ShippingCost    float64         `json:"shipping_cost"`
@@ -47,27 +63,33 @@ type Order struct {
 	ShippingAddress ShippingAddress `json:"shipping_address"`
 	CreatedAt       time.Time       `json:"created_at"`
 	UpdatedAt       time.Time       `json:"updated_at"`
+
+	// PaymentClientSecret lets the browser finish the payment with Stripe. It is
+	// only part of the answer to "create order" and is never stored.
+	PaymentClientSecret string `json:"payment_client_secret,omitempty"`
 }
 
-// CreateOrderRequest is the payload for creating a new order.
+// CreateOrderRequest is the payload for creating a new order. The price is not
+// part of it: it always comes from the catalogue.
 type CreateOrderRequest struct {
-	UserID          string          `json:"user_id" binding:"required"`
-	Items           []OrderItem     `json:"items" binding:"required,min=1"`
-	ShippingAddress ShippingAddress `json:"shipping_address" binding:"required"`
+	Items           []CreateOrderItem `json:"items" binding:"required,min=1,max=100,dive"`
+	ShippingAddress ShippingAddress   `json:"shipping_address" binding:"required"`
+	CustomerName    string            `json:"customer_name" binding:"max=200"`
+	// Optional. With it the payment is confirmed at once; without it the answer
+	// contains payment_client_secret and the order waits for the payment.
+	PaymentMethodID string `json:"payment_method_id"`
+
+	UserID        string `json:"-"`
+	CustomerEmail string `json:"-"`
+}
+
+// CreateOrderItem is one requested product.
+type CreateOrderItem struct {
+	ProductID string `json:"product_id" binding:"required,max=36"`
+	Quantity  int    `json:"quantity" binding:"required,min=1,max=1000"`
 }
 
 // UpdateStatusRequest is the payload for updating order status.
 type UpdateStatusRequest struct {
 	Status string `json:"status" binding:"required"`
-}
-
-// ValidStatus checks whether a given status string is a valid order status.
-func ValidStatus(status string) bool {
-	switch status {
-	case OrderStatusPending, OrderStatusConfirmed, OrderStatusPaymentProcessing,
-		OrderStatusPaid, OrderStatusShipping, OrderStatusDelivered,
-		OrderStatusCancelled, OrderStatusRefunded:
-		return true
-	}
-	return false
 }

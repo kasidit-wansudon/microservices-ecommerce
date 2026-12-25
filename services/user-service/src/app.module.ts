@@ -7,7 +7,7 @@ import { HealthController } from './health/health.controller';
 
 @Module({
   imports: [
-    TypeOrmModule.forRoot(databaseConfig),
+    TypeOrmModule.forRootAsync({ useFactory: databaseConfig }),
     UserModule,
     AuthModule,
   ],

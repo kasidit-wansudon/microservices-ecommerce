@@ -12,10 +12,10 @@ import (
 
 	"github.com/gin-gonic/gin"
 	_ "github.com/lib/pq"
-	"github.com/redis/go-redis/v9"
-	"github.com/stripe/stripe-go/v76"
 
 	"github.com/kasidit-wansudon/microservices-ecommerce/services/payment-service/internal/config"
+	"github.com/kasidit-wansudon/microservices-ecommerce/services/payment-service/internal/events"
+	"github.com/kasidit-wansudon/microservices-ecommerce/services/payment-service/internal/gateway"
 	grpcserver "github.com/kasidit-wansudon/microservices-ecommerce/services/payment-service/internal/grpc"
 	"github.com/kasidit-wansudon/microservices-ecommerce/services/payment-service/internal/handler"
 	"github.com/kasidit-wansudon/microservices-ecommerce/services/payment-service/internal/repository"
@@ -25,7 +25,10 @@ import (
 
 func main() {
 	// Load configuration.
-	cfg := config.LoadConfig()
+	cfg, err := config.LoadConfig()
+	if err != nil {
+		log.Fatalf("Invalid configuration: %v", err)
+	}
 
 	// Initialize PostgreSQL connection.
 	db, err := sql.Open("postgres", cfg.DatabaseURL)
@@ -43,40 +46,29 @@ func main() {
 	}
 	log.Println("Connected to PostgreSQL")
 
-	// Initialize Redis client.
-	redisOpts, err := redis.ParseURL(cfg.RedisURL)
-	if err != nil {
-		log.Fatalf("Failed to parse Redis URL: %v", err)
-	}
-	redisClient := redis.NewClient(redisOpts)
-	defer redisClient.Close()
-
-	ctx := context.Background()
-	if err := redisClient.Ping(ctx).Err(); err != nil {
-		log.Fatalf("Failed to ping Redis: %v", err)
-	}
-	log.Println("Connected to Redis")
-
-	// Initialize Stripe.
-	if cfg.StripeSecretKey != "" {
-		stripe.Key = cfg.StripeSecretKey
-		log.Println("Stripe API key configured")
-	} else {
-		log.Println("WARNING: Stripe API key not set - running in fallback mode")
-	}
-
 	// Initialize repository.
 	paymentRepo, err := repository.NewPostgresPaymentRepository(db)
 	if err != nil {
 		log.Fatalf("Failed to initialize payment repository: %v", err)
 	}
 
+	var provider gateway.Gateway
+	if cfg.Simulate {
+		log.Println("WARNING: PAYMENT_SIMULATION is on - no money is charged")
+		provider = gateway.Simulated{}
+	} else {
+		provider = gateway.NewStripe(cfg.StripeSecretKey)
+	}
+
+	publisher := events.NewPublisher(cfg.RabbitMQURL, "payment_events")
+	defer publisher.Close()
+
 	// Initialize service.
-	paymentService := service.NewPaymentService(paymentRepo, redisClient, cfg.StripeSecretKey)
+	paymentService := service.NewPaymentService(paymentRepo, provider, publisher)
 
 	// Initialize HTTP handlers.
 	paymentHandler := handler.NewPaymentHandler(paymentService)
-	webhookHandler := webhook.NewStripeWebhookHandler(cfg.StripeWebhookSecret, paymentRepo)
+	webhookHandler := webhook.NewStripeWebhookHandler(cfg.StripeWebhookSecret, paymentService)
 
 	// Setup Gin router.
 	router := gin.Default()
@@ -94,7 +86,7 @@ func main() {
 		Addr:         ":" + cfg.Port,
 		Handler:      router,
 		ReadTimeout:  10 * time.Second,
-		WriteTimeout: 10 * time.Second,
+		WriteTimeout: 30 * time.Second,
 	}
 
 	go func() {

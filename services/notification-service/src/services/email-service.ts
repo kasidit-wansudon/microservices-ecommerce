@@ -43,6 +43,11 @@ export class EmailService {
   }
 
   async sendEmail(to: string, subject: string, html: string): Promise<void> {
+    if (!to) {
+      logger.warn('No e-mail address, nothing sent', { subject });
+      return;
+    }
+
     if (!this.isConfigured || !this.transporter) {
       logger.info('Email (not sent - SMTP not configured):', {
         to,

@@ -1,7 +1,9 @@
+// Package grpc exposes the catalogue to the other services.
 package grpc
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"net"
@@ -10,97 +12,15 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/reflection"
 	"google.golang.org/grpc/status"
-	"google.golang.org/protobuf/proto"
 
 	"github.com/kasidit-wansudon/microservices-ecommerce/services/product-service/internal/model"
+	"github.com/kasidit-wansudon/microservices-ecommerce/services/product-service/internal/pb/productpb"
 	"github.com/kasidit-wansudon/microservices-ecommerce/services/product-service/internal/service"
 )
 
-// ---- Inline proto-like message types ----
-// These types implement proto.Message so they can be used with gRPC.
-// In production, these would be generated from .proto files.
-
-// GetProductRequest is the request message for GetProduct.
-type GetProductRequest struct {
-	state         [0]byte
-	Id string
-}
-
-func (m *GetProductRequest) ProtoReflect() proto.Message { return nil }
-func (m *GetProductRequest) Reset()                       {}
-func (m *GetProductRequest) String() string               { return fmt.Sprintf("GetProductRequest{Id: %s}", m.Id) }
-func (m *GetProductRequest) ProtoMessage()                {}
-
-// ProductResponse is the response message for product operations.
-type ProductResponse struct {
-	state       [0]byte
-	Id          string
-	Name        string
-	Description string
-	Price       float64
-	CategoryId  string
-	Stock       int32
-	Sku         string
-	Active      bool
-}
-
-func (m *ProductResponse) ProtoReflect() proto.Message { return nil }
-func (m *ProductResponse) Reset()                       {}
-func (m *ProductResponse) String() string               { return fmt.Sprintf("ProductResponse{Id: %s}", m.Id) }
-func (m *ProductResponse) ProtoMessage()                {}
-
-// CheckInventoryRequest is the request for checking inventory.
-type CheckInventoryRequest struct {
-	state     [0]byte
-	ProductId string
-}
-
-func (m *CheckInventoryRequest) ProtoReflect() proto.Message { return nil }
-func (m *CheckInventoryRequest) Reset()                       {}
-func (m *CheckInventoryRequest) String() string               { return "CheckInventoryRequest" }
-func (m *CheckInventoryRequest) ProtoMessage()                {}
-
-// CheckInventoryResponse is the response for inventory checks.
-type CheckInventoryResponse struct {
-	state     [0]byte
-	ProductId string
-	Stock     int32
-	Available bool
-}
-
-func (m *CheckInventoryResponse) ProtoReflect() proto.Message { return nil }
-func (m *CheckInventoryResponse) Reset()                       {}
-func (m *CheckInventoryResponse) String() string               { return "CheckInventoryResponse" }
-func (m *CheckInventoryResponse) ProtoMessage()                {}
-
-// ReserveInventoryRequest is the request for reserving inventory.
-type ReserveInventoryRequest struct {
-	state     [0]byte
-	ProductId string
-	Quantity  int32
-}
-
-func (m *ReserveInventoryRequest) ProtoReflect() proto.Message { return nil }
-func (m *ReserveInventoryRequest) Reset()                       {}
-func (m *ReserveInventoryRequest) String() string               { return "ReserveInventoryRequest" }
-func (m *ReserveInventoryRequest) ProtoMessage()                {}
-
-// ReserveInventoryResponse is the response for inventory reservations.
-type ReserveInventoryResponse struct {
-	state   [0]byte
-	Success bool
-	Message string
-}
-
-func (m *ReserveInventoryResponse) ProtoReflect() proto.Message { return nil }
-func (m *ReserveInventoryResponse) Reset()                       {}
-func (m *ReserveInventoryResponse) String() string               { return "ReserveInventoryResponse" }
-func (m *ReserveInventoryResponse) ProtoMessage()                {}
-
-// ---- gRPC Server Implementation ----
-
-// ProductGRPCServer implements the product gRPC service.
+// ProductGRPCServer implements the ProductService of proto/product.proto.
 type ProductGRPCServer struct {
+	productpb.UnimplementedProductServiceServer
 	service *service.ProductService
 }
 
@@ -109,53 +29,69 @@ func NewProductGRPCServer(svc *service.ProductService) *ProductGRPCServer {
 	return &ProductGRPCServer{service: svc}
 }
 
-// GetProduct retrieves a product by ID via gRPC.
-func (s *ProductGRPCServer) GetProduct(ctx context.Context, productID string) (*model.Product, error) {
-	if productID == "" {
-		return nil, status.Error(codes.InvalidArgument, "product ID is required")
-	}
-
-	product, err := s.service.GetProduct(ctx, productID)
+// GetProduct returns name, price and availability of one product.
+func (s *ProductGRPCServer) GetProduct(ctx context.Context, req *productpb.GetProductRequest) (*productpb.ProductResponse, error) {
+	p, err := s.service.GetProduct(ctx, req.GetId())
 	if err != nil {
-		if err.Error() == "product not found" {
-			return nil, status.Error(codes.NotFound, "product not found")
-		}
-		return nil, status.Error(codes.Internal, err.Error())
+		return nil, toStatus(err)
 	}
-	return product, nil
+	return &productpb.ProductResponse{Product: &productpb.Product{
+		Id:     p.ID,
+		Name:   p.Name,
+		Price:  p.Price,
+		Stock:  int32(p.Stock),
+		Sku:    p.SKU,
+		Active: p.Active,
+	}}, nil
 }
 
-// CheckInventory checks available stock via gRPC.
-func (s *ProductGRPCServer) CheckInventory(ctx context.Context, productID string) (int, bool, error) {
-	if productID == "" {
-		return 0, false, status.Error(codes.InvalidArgument, "product ID is required")
-	}
-
-	stock, err := s.service.CheckInventory(ctx, productID)
+// CheckInventory reports whether the requested quantity is in stock.
+func (s *ProductGRPCServer) CheckInventory(ctx context.Context, req *productpb.CheckInventoryRequest) (*productpb.CheckInventoryResponse, error) {
+	stock, err := s.service.CheckInventory(ctx, req.GetProductId())
 	if err != nil {
-		return 0, false, status.Error(codes.Internal, err.Error())
+		return nil, toStatus(err)
 	}
-	return stock, stock > 0, nil
+	return &productpb.CheckInventoryResponse{
+		Available:    stock >= int(req.GetQuantity()),
+		CurrentStock: int32(stock),
+	}, nil
 }
 
-// ReserveInventory reserves inventory for a product via gRPC.
-func (s *ProductGRPCServer) ReserveInventory(ctx context.Context, productID string, quantity int) error {
-	if productID == "" {
-		return status.Error(codes.InvalidArgument, "product ID is required")
+// ReserveInventory takes all items of an order out of stock, or none.
+func (s *ProductGRPCServer) ReserveInventory(ctx context.Context, req *productpb.ReserveInventoryRequest) (*productpb.ReserveInventoryResponse, error) {
+	items := make([]model.InventoryItem, 0, len(req.GetItems()))
+	for _, it := range req.GetItems() {
+		items = append(items, model.InventoryItem{ProductID: it.GetProductId(), Quantity: int(it.GetQuantity())})
 	}
-	if quantity <= 0 {
-		return status.Error(codes.InvalidArgument, "quantity must be greater than zero")
+	if err := s.service.ReserveInventory(ctx, req.GetOrderId(), items); err != nil {
+		return nil, toStatus(err)
 	}
+	return &productpb.ReserveInventoryResponse{}, nil
+}
 
-	if err := s.service.ReserveInventory(ctx, productID, quantity); err != nil {
-		return status.Error(codes.Internal, err.Error())
+// ReleaseInventory puts the items of an order back into stock.
+func (s *ProductGRPCServer) ReleaseInventory(ctx context.Context, req *productpb.ReleaseInventoryRequest) (*productpb.ReleaseInventoryResponse, error) {
+	if err := s.service.ReleaseInventory(ctx, req.GetOrderId()); err != nil {
+		return nil, toStatus(err)
 	}
-	return nil
+	return &productpb.ReleaseInventoryResponse{}, nil
+}
+
+func toStatus(err error) error {
+	switch {
+	case errors.Is(err, model.ErrInvalid):
+		return status.Error(codes.InvalidArgument, err.Error())
+	case errors.Is(err, model.ErrNotFound):
+		return status.Error(codes.NotFound, err.Error())
+	case errors.Is(err, model.ErrInsufficientStock):
+		return status.Error(codes.FailedPrecondition, err.Error())
+	default:
+		log.Printf("internal error: %v", err)
+		return status.Error(codes.Internal, "internal error")
+	}
 }
 
 // StartGRPCServer starts the gRPC server on the given port.
-// It registers a basic gRPC service with reflection enabled for service discovery.
-// Full proto-based service registration should replace this when proto generation is set up.
 func StartGRPCServer(port string, svc *service.ProductService) (*grpc.Server, error) {
 	lis, err := net.Listen("tcp", ":"+port)
 	if err != nil {
@@ -163,18 +99,11 @@ func StartGRPCServer(port string, svc *service.ProductService) (*grpc.Server, er
 	}
 
 	grpcServer := grpc.NewServer()
-
-	// Enable server reflection for service discovery and debugging tools
+	productpb.RegisterProductServiceServer(grpcServer, NewProductGRPCServer(svc))
 	reflection.Register(grpcServer)
 
-	// Store the product gRPC server for direct method calls
-	_ = NewProductGRPCServer(svc)
-
-	log.Printf("gRPC server listening on port %s", port)
-	log.Printf("Note: Full proto-based service registration pending proto generation setup")
-	log.Printf("gRPC server supports reflection for service discovery")
-
 	go func() {
+		log.Printf("gRPC server listening on port %s", port)
 		if err := grpcServer.Serve(lis); err != nil {
 			log.Printf("gRPC server error: %v", err)
 		}

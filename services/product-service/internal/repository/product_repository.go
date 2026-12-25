@@ -3,12 +3,13 @@ package repository
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
 
 	"github.com/google/uuid"
-	_ "github.com/lib/pq"
+	"github.com/lib/pq"
 
 	"github.com/kasidit-wansudon/microservices-ecommerce/services/product-service/internal/model"
 )
@@ -17,13 +18,16 @@ import (
 type ProductRepository interface {
 	Create(ctx context.Context, product *model.Product) error
 	GetByID(ctx context.Context, id string) (*model.Product, error)
-	Update(ctx context.Context, product *model.Product) error
+	// Update writes the product. The stock is written only if setStock is true,
+	// so that editing a name cannot undo a reservation made at the same time.
+	Update(ctx context.Context, product *model.Product, setStock bool) error
 	Delete(ctx context.Context, id string) error
 	List(ctx context.Context, params model.ListParams) (*model.ListResult, error)
 	Search(ctx context.Context, query string, params model.ListParams) (*model.ListResult, error)
 	CreateCategory(ctx context.Context, category *model.Category) error
 	ListCategories(ctx context.Context) ([]model.Category, error)
-	UpdateStock(ctx context.Context, id string, quantity int) error
+	Reserve(ctx context.Context, orderID string, items []model.InventoryItem) error
+	Release(ctx context.Context, orderID string) error
 	GetStock(ctx context.Context, id string) (int, error)
 }
 
@@ -68,11 +72,22 @@ func (r *PostgresProductRepository) initTables() error {
 		updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
 	);`
 
-	indexSKU := `CREATE INDEX IF NOT EXISTS idx_products_sku ON products(sku);`
+	// One row per order and product. It makes reserving and releasing safe to
+	// repeat, which the order saga relies on after a timeout.
+	reservationsTable := `
+	CREATE TABLE IF NOT EXISTS inventory_reservations (
+		order_id   VARCHAR(36) NOT NULL,
+		product_id VARCHAR(36) NOT NULL,
+		quantity   INTEGER NOT NULL CHECK (quantity > 0),
+		released   BOOLEAN NOT NULL DEFAULT false,
+		created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+		PRIMARY KEY (order_id, product_id)
+	);`
+
 	indexCategory := `CREATE INDEX IF NOT EXISTS idx_products_category_id ON products(category_id);`
 	indexActive := `CREATE INDEX IF NOT EXISTS idx_products_active ON products(active);`
 
-	for _, stmt := range []string{categoriesTable, productsTable, indexSKU, indexCategory, indexActive} {
+	for _, stmt := range []string{categoriesTable, productsTable, reservationsTable, indexCategory, indexActive} {
 		if _, err := r.db.Exec(stmt); err != nil {
 			return fmt.Errorf("failed to execute statement: %w", err)
 		}
@@ -108,7 +123,7 @@ func (r *PostgresProductRepository) Create(ctx context.Context, product *model.P
 		product.UpdatedAt,
 	)
 	if err != nil {
-		return fmt.Errorf("failed to create product: %w", err)
+		return fmt.Errorf("failed to create product: %w", translate(err))
 	}
 	return nil
 }
@@ -144,16 +159,18 @@ func (r *PostgresProductRepository) GetByID(ctx context.Context, id string) (*mo
 }
 
 // Update modifies an existing product.
-func (r *PostgresProductRepository) Update(ctx context.Context, product *model.Product) error {
+func (r *PostgresProductRepository) Update(ctx context.Context, product *model.Product, setStock bool) error {
 	product.UpdatedAt = time.Now().UTC()
 
 	query := `
 		UPDATE products
-		SET name = $2, description = $3, price = $4, category_id = $5, stock = $6,
+		SET name = $2, description = $3, price = $4, category_id = $5,
+		    stock = CASE WHEN $12 THEN $6 ELSE stock END,
 		    sku = $7, images = $8, attributes = $9, active = $10, updated_at = $11
-		WHERE id = $1`
+		WHERE id = $1
+		RETURNING stock`
 
-	result, err := r.db.ExecContext(ctx, query,
+	err := r.db.QueryRowContext(ctx, query,
 		product.ID,
 		product.Name,
 		product.Description,
@@ -165,17 +182,13 @@ func (r *PostgresProductRepository) Update(ctx context.Context, product *model.P
 		product.Attributes,
 		product.Active,
 		product.UpdatedAt,
-	)
-	if err != nil {
-		return fmt.Errorf("failed to update product: %w", err)
+		setStock,
+	).Scan(&product.Stock)
+	if errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("product %w", model.ErrNotFound)
 	}
-
-	rows, err := result.RowsAffected()
 	if err != nil {
-		return fmt.Errorf("failed to check rows affected: %w", err)
-	}
-	if rows == 0 {
-		return fmt.Errorf("product not found")
+		return fmt.Errorf("failed to update product: %w", translate(err))
 	}
 	return nil
 }
@@ -193,7 +206,7 @@ func (r *PostgresProductRepository) Delete(ctx context.Context, id string) error
 		return fmt.Errorf("failed to check rows affected: %w", err)
 	}
 	if rows == 0 {
-		return fmt.Errorf("product not found")
+		return fmt.Errorf("product %w", model.ErrNotFound)
 	}
 	return nil
 }
@@ -209,7 +222,7 @@ func (r *PostgresProductRepository) List(ctx context.Context, params model.ListP
 
 	// Count total
 	var total int
-	countQuery := `SELECT COUNT(*) FROM products`
+	countQuery := `SELECT COUNT(*) FROM products WHERE active`
 	if err := r.db.QueryRowContext(ctx, countQuery).Scan(&total); err != nil {
 		return nil, fmt.Errorf("failed to count products: %w", err)
 	}
@@ -221,6 +234,7 @@ func (r *PostgresProductRepository) List(ctx context.Context, params model.ListP
 	query := fmt.Sprintf(`
 		SELECT id, name, description, price, COALESCE(category_id, ''), stock, sku, images, attributes, active, created_at, updated_at
 		FROM products
+		WHERE active
 		%s
 		LIMIT $1 OFFSET $2`, orderClause)
 
@@ -258,11 +272,11 @@ func (r *PostgresProductRepository) Search(ctx context.Context, query string, pa
 		params.PageSize = 20
 	}
 
-	searchPattern := "%" + query + "%"
+	searchPattern := "%" + likeEscaper.Replace(query) + "%"
 
 	// Count total matching
 	var total int
-	countQuery := `SELECT COUNT(*) FROM products WHERE name ILIKE $1 OR description ILIKE $1 OR sku ILIKE $1`
+	countQuery := `SELECT COUNT(*) FROM products WHERE active AND (name ILIKE $1 OR description ILIKE $1 OR sku ILIKE $1)`
 	if err := r.db.QueryRowContext(ctx, countQuery, searchPattern).Scan(&total); err != nil {
 		return nil, fmt.Errorf("failed to count search results: %w", err)
 	}
@@ -273,7 +287,7 @@ func (r *PostgresProductRepository) Search(ctx context.Context, query string, pa
 	searchQuery := fmt.Sprintf(`
 		SELECT id, name, description, price, COALESCE(category_id, ''), stock, sku, images, attributes, active, created_at, updated_at
 		FROM products
-		WHERE name ILIKE $1 OR description ILIKE $1 OR sku ILIKE $1
+		WHERE active AND (name ILIKE $1 OR description ILIKE $1 OR sku ILIKE $1)
 		%s
 		LIMIT $2 OFFSET $3`, orderClause)
 
@@ -329,7 +343,7 @@ func (r *PostgresProductRepository) CreateCategory(ctx context.Context, category
 		category.UpdatedAt,
 	)
 	if err != nil {
-		return fmt.Errorf("failed to create category: %w", err)
+		return fmt.Errorf("failed to create category: %w", translate(err))
 	}
 	return nil
 }
@@ -344,7 +358,7 @@ func (r *PostgresProductRepository) ListCategories(ctx context.Context) ([]model
 	}
 	defer rows.Close()
 
-	var categories []model.Category
+	categories := []model.Category{}
 	for rows.Next() {
 		var cat model.Category
 		if err := rows.Scan(&cat.ID, &cat.Name, &cat.Description, &cat.ParentID, &cat.CreatedAt, &cat.UpdatedAt); err != nil {
@@ -358,19 +372,55 @@ func (r *PostgresProductRepository) ListCategories(ctx context.Context) ([]model
 	return categories, nil
 }
 
-// UpdateStock atomically updates the stock for a product.
-func (r *PostgresProductRepository) UpdateStock(ctx context.Context, id string, quantity int) error {
-	query := `UPDATE products SET stock = stock + $2, updated_at = NOW() WHERE id = $1 AND stock + $2 >= 0`
-	result, err := r.db.ExecContext(ctx, query, id, quantity)
+// Reserve takes the items out of stock in one transaction. If one of them is
+// short, nothing changes.
+func (r *PostgresProductRepository) Reserve(ctx context.Context, orderID string, items []model.InventoryItem) error {
+	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
-		return fmt.Errorf("failed to update stock: %w", err)
+		return fmt.Errorf("begin transaction: %w", err)
 	}
-	rows, err := result.RowsAffected()
+	defer tx.Rollback()
+
+	for _, it := range items {
+		inserted, err := tx.ExecContext(ctx, `
+			INSERT INTO inventory_reservations (order_id, product_id, quantity)
+			VALUES ($1, $2, $3) ON CONFLICT DO NOTHING`, orderID, it.ProductID, it.Quantity)
+		if err != nil {
+			return fmt.Errorf("record reservation: %w", err)
+		}
+		if n, err := inserted.RowsAffected(); err != nil {
+			return err
+		} else if n == 0 {
+			continue // reserved by an earlier call for the same order
+		}
+
+		updated, err := tx.ExecContext(ctx, `
+			UPDATE products SET stock = stock - $2, updated_at = NOW()
+			WHERE id = $1 AND active AND stock >= $2`, it.ProductID, it.Quantity)
+		if err != nil {
+			return fmt.Errorf("update stock: %w", err)
+		}
+		if n, err := updated.RowsAffected(); err != nil {
+			return err
+		} else if n == 0 {
+			return fmt.Errorf("product %s: %w", it.ProductID, model.ErrInsufficientStock)
+		}
+	}
+	return tx.Commit()
+}
+
+// Release puts the reserved items of an order back, once.
+func (r *PostgresProductRepository) Release(ctx context.Context, orderID string) error {
+	_, err := r.db.ExecContext(ctx, `
+		WITH freed AS (
+			UPDATE inventory_reservations SET released = true
+			WHERE order_id = $1 AND NOT released
+			RETURNING product_id, quantity
+		)
+		UPDATE products p SET stock = p.stock + freed.quantity, updated_at = NOW()
+		FROM freed WHERE p.id = freed.product_id`, orderID)
 	if err != nil {
-		return fmt.Errorf("failed to check rows affected: %w", err)
-	}
-	if rows == 0 {
-		return fmt.Errorf("product not found or insufficient stock")
+		return fmt.Errorf("release stock: %w", err)
 	}
 	return nil
 }
@@ -381,7 +431,7 @@ func (r *PostgresProductRepository) GetStock(ctx context.Context, id string) (in
 	query := `SELECT stock FROM products WHERE id = $1`
 	err := r.db.QueryRowContext(ctx, query, id).Scan(&stock)
 	if err == sql.ErrNoRows {
-		return 0, fmt.Errorf("product not found")
+		return 0, fmt.Errorf("product %w", model.ErrNotFound)
 	}
 	if err != nil {
 		return 0, fmt.Errorf("failed to get stock: %w", err)
@@ -390,6 +440,22 @@ func (r *PostgresProductRepository) GetStock(ctx context.Context, id string) (in
 }
 
 // Helper functions
+
+var likeEscaper = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+
+// translate turns constraint violations into errors the client can act on.
+func translate(err error) error {
+	var pqErr *pq.Error
+	if errors.As(err, &pqErr) {
+		switch pqErr.Code.Name() {
+		case "unique_violation":
+			return fmt.Errorf("SKU %w", model.ErrConflict)
+		case "foreign_key_violation":
+			return fmt.Errorf("%w: unknown category", model.ErrInvalid)
+		}
+	}
+	return err
+}
 
 func nullableString(s string) interface{} {
 	if s == "" {
@@ -410,11 +476,11 @@ func buildOrderClause(sort, order string) string {
 	if strings.ToUpper(order) == "ASC" {
 		orderDir = "ASC"
 	}
-	return fmt.Sprintf("ORDER BY %s %s", sortCol, orderDir)
+	return fmt.Sprintf("ORDER BY %s %s, id", sortCol, orderDir)
 }
 
 func scanProducts(rows *sql.Rows) ([]model.Product, error) {
-	var products []model.Product
+	products := []model.Product{}
 	for rows.Next() {
 		var p model.Product
 		if err := rows.Scan(
