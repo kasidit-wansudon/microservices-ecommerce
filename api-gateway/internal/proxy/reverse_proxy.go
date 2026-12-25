@@ -1,14 +1,21 @@
 package proxy
 
 import (
+	"context"
+	"errors"
 	"log"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 )
+
+// StatusClientClosedRequest is the (nginx) status for a client that hung up
+// before the backend answered.
+const StatusClientClosedRequest = 499
 
 // ReverseProxy wraps httputil.ReverseProxy with the target URL.
 type ReverseProxy struct {
@@ -32,8 +39,25 @@ func NewReverseProxy(targetURL string) (*ReverseProxy, error) {
 		req.Host = target.Host
 	}
 
+	// The gateway owns these headers. Without this a browser would see the
+	// CORS headers twice (gateway + backend) and reject the response.
+	proxy.ModifyResponse = func(resp *http.Response) error {
+		for name := range resp.Header {
+			if strings.HasPrefix(name, "Access-Control-") {
+				resp.Header.Del(name)
+			}
+		}
+		resp.Header.Set("X-Request-ID", resp.Request.Header.Get("X-Request-ID"))
+		return nil
+	}
+
 	proxy.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
+		if errors.Is(err, context.Canceled) {
+			w.WriteHeader(StatusClientClosedRequest)
+			return
+		}
 		log.Printf("proxy error: %v", err)
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		w.WriteHeader(http.StatusBadGateway)
 		_, _ = w.Write([]byte(`{"error":"service unavailable"}`))
 	}
@@ -60,24 +84,16 @@ func (rp *ReverseProxy) ProxyHandler() gin.HandlerFunc {
 		}
 		c.Request.Header.Set("X-Request-ID", requestID)
 
-		// Set forwarded headers.
-		c.Request.Header.Set("X-Forwarded-For", c.ClientIP())
+		// Set forwarded headers. httputil appends the peer address to
+		// X-Forwarded-For by itself, so drop whatever an untrusted client sent.
+		c.Request.Header.Del("X-Forwarded-For")
+		c.Request.Header.Set("X-Real-IP", c.ClientIP())
 		c.Request.Header.Set("X-Forwarded-Host", c.Request.Host)
 		c.Request.Header.Set("X-Forwarded-Proto", "http")
 		if c.Request.TLS != nil {
 			c.Request.Header.Set("X-Forwarded-Proto", "https")
 		}
 
-		// Propagate user_id from auth middleware if present.
-		if userID, exists := c.Get("user_id"); exists {
-			if uid, ok := userID.(string); ok {
-				c.Request.Header.Set("X-User-ID", uid)
-			}
-		}
-
 		rp.ServeHTTP(c.Writer, c.Request)
-
-		// Set the request ID on the response as well.
-		c.Header("X-Request-ID", requestID)
 	}
 }

@@ -9,97 +9,36 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/gin-gonic/gin"
 	"github.com/redis/go-redis/v9"
 
 	"github.com/kasidit-wansudon/microservices-ecommerce/api-gateway/internal/config"
-	"github.com/kasidit-wansudon/microservices-ecommerce/api-gateway/internal/middleware"
-	"github.com/kasidit-wansudon/microservices-ecommerce/api-gateway/internal/proxy"
+	"github.com/kasidit-wansudon/microservices-ecommerce/api-gateway/internal/server"
 )
 
 func main() {
-	// Load configuration.
-	cfg := config.Load()
+	cfg, err := config.Load()
+	if err != nil {
+		log.Fatalf("invalid configuration: %v", err)
+	}
 
-	// Set up Redis client for rate limiting.
-	rdb := redis.NewClient(&redis.Options{
-		Addr: cfg.RedisURL,
-	})
+	// Redis backs the rate limiter only, so the gateway starts without it.
+	redisOpts, err := redis.ParseURL(cfg.RedisURL)
+	if err != nil {
+		log.Fatalf("invalid REDIS_URL: %v", err)
+	}
+	rdb := redis.NewClient(redisOpts)
 
-	// Verify Redis connectivity (non-fatal: the gateway degrades gracefully).
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	if err := rdb.Ping(ctx).Err(); err != nil {
-		log.Printf("WARNING: Redis unavailable at %s: %v (rate limiting will be disabled)", cfg.RedisURL, err)
+		log.Printf("WARNING: Redis unavailable: %v (requests are not rate limited until it is back)", err)
 	} else {
-		log.Printf("Connected to Redis at %s", cfg.RedisURL)
+		log.Println("Connected to Redis")
 	}
 
-	// Build reverse proxies for each backend service.
-	productProxy, err := proxy.NewReverseProxy(cfg.ProductServiceURL)
+	router, err := server.NewRouter(cfg, rdb)
 	if err != nil {
-		log.Fatalf("failed to create product proxy: %v", err)
-	}
-	orderProxy, err := proxy.NewReverseProxy(cfg.OrderServiceURL)
-	if err != nil {
-		log.Fatalf("failed to create order proxy: %v", err)
-	}
-	paymentProxy, err := proxy.NewReverseProxy(cfg.PaymentServiceURL)
-	if err != nil {
-		log.Fatalf("failed to create payment proxy: %v", err)
-	}
-	userProxy, err := proxy.NewReverseProxy(cfg.UserServiceURL)
-	if err != nil {
-		log.Fatalf("failed to create user proxy: %v", err)
-	}
-
-	// Set up circuit breaker.
-	cb := middleware.NewCircuitBreaker(middleware.DefaultCircuitBreakerConfig())
-
-	// Configure Gin router.
-	router := gin.New()
-
-	// Global middleware stack.
-	router.Use(middleware.LoggingMiddleware())
-	router.Use(middleware.CORSMiddleware())
-	router.Use(middleware.RateLimiterMiddleware(rdb, middleware.DefaultRateLimiterConfig()))
-	router.Use(middleware.AuthMiddleware(cfg.JWTSecret))
-
-	// Health check (local, not proxied).
-	router.GET("/health", func(c *gin.Context) {
-		c.JSON(http.StatusOK, gin.H{
-			"status":  "healthy",
-			"service": "api-gateway",
-		})
-	})
-
-	// API v1 route groups with circuit breaker and proxy handlers.
-	v1 := router.Group("/api/v1")
-	{
-		// Product service routes.
-		products := v1.Group("/products")
-		products.Use(cb.Middleware("product-service"))
-		products.Any("/*path", productProxy.ProxyHandler())
-
-		// Order service routes.
-		orders := v1.Group("/orders")
-		orders.Use(cb.Middleware("order-service"))
-		orders.Any("/*path", orderProxy.ProxyHandler())
-
-		// Payment service routes.
-		payments := v1.Group("/payments")
-		payments.Use(cb.Middleware("payment-service"))
-		payments.Any("/*path", paymentProxy.ProxyHandler())
-
-		// User service routes.
-		users := v1.Group("/users")
-		users.Use(cb.Middleware("user-service"))
-		users.Any("/*path", userProxy.ProxyHandler())
-
-		// Auth routes (also proxied to user service).
-		auth := v1.Group("/auth")
-		auth.Use(cb.Middleware("user-service"))
-		auth.Any("/*path", userProxy.ProxyHandler())
+		log.Fatalf("failed to build router: %v", err)
 	}
 
 	// Create the HTTP server.

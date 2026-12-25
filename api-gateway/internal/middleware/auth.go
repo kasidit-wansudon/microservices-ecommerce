@@ -1,7 +1,6 @@
 package middleware
 
 import (
-	"fmt"
 	"net/http"
 	"strings"
 
@@ -9,11 +8,27 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 )
 
+// Headers that tell the backends who is calling.
+const (
+	HeaderUserID    = "X-User-ID"
+	HeaderUserRole  = "X-User-Role"
+	HeaderUserEmail = "X-User-Email"
+)
+
+var identityHeaders = []string{HeaderUserID, HeaderUserRole, HeaderUserEmail}
+
 // AuthMiddleware returns a Gin middleware that validates JWT tokens from the
-// Authorization header. It skips authentication for public routes such as
-// health checks, login, registration, and product listing (GET).
+// Authorization header and passes the caller's identity on to the backends. It
+// skips authentication for public routes such as health checks, login,
+// registration, and browsing the catalogue.
 func AuthMiddleware(jwtSecret string) gin.HandlerFunc {
 	return func(c *gin.Context) {
+		// The backends trust these headers, so a client must never be able to
+		// send them itself, not even on public routes.
+		for _, h := range identityHeaders {
+			c.Request.Header.Del(h)
+		}
+
 		// Skip auth for public routes.
 		if isPublicRoute(c) {
 			c.Next()
@@ -35,32 +50,26 @@ func AuthMiddleware(jwtSecret string) gin.HandlerFunc {
 		tokenString := parts[1]
 
 		// Parse and validate the JWT.
-		token, err := jwt.Parse(tokenString, func(token *jwt.Token) (interface{}, error) {
-			// Ensure the signing method is HMAC.
-			if _, ok := token.Method.(*jwt.SigningMethodHMAC); !ok {
-				return nil, jwt.ErrSignatureInvalid
-			}
+		claims := jwt.MapClaims{}
+		_, err := jwt.ParseWithClaims(tokenString, claims, func(*jwt.Token) (interface{}, error) {
 			return []byte(jwtSecret), nil
-		})
-
-		if err != nil || !token.Valid {
+		}, jwt.WithValidMethods([]string{"HS256"}), jwt.WithExpirationRequired())
+		if err != nil {
 			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "invalid or expired token"})
 			return
 		}
 
-		// Extract claims and set user_id in context.
-		claims, ok := token.Claims.(jwt.MapClaims)
-		if !ok {
+		userID, _ := claims["sub"].(string)
+		if userID == "" {
 			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "invalid token claims"})
 			return
 		}
+		role, _ := claims["role"].(string)
+		email, _ := claims["email"].(string)
 
-		// Try user_id claim first, then fall back to sub.
-		if userID, exists := claims["user_id"]; exists {
-			c.Set("user_id", fmt.Sprintf("%v", userID))
-		} else if sub, exists := claims["sub"]; exists {
-			c.Set("user_id", fmt.Sprintf("%v", sub))
-		}
+		c.Request.Header.Set(HeaderUserID, userID)
+		c.Request.Header.Set(HeaderUserRole, role)
+		c.Request.Header.Set(HeaderUserEmail, email)
 
 		c.Next()
 	}
@@ -81,9 +90,18 @@ func isPublicRoute(c *gin.Context) bool {
 		return true
 	}
 
-	// GET requests on products are public (browsing).
-	if strings.HasPrefix(path, "/api/v1/products") && method == http.MethodGet {
+	// Stripe signs its calls itself; the payment service checks the signature.
+	if path == "/api/v1/webhooks/stripe" && method == http.MethodPost {
 		return true
+	}
+
+	// Browsing the catalogue is public.
+	if method == http.MethodGet {
+		for _, prefix := range []string{"/api/v1/products", "/api/v1/categories"} {
+			if path == prefix || strings.HasPrefix(path, prefix+"/") {
+				return true
+			}
+		}
 	}
 
 	return false
