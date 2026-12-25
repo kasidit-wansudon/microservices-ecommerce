@@ -91,7 +91,7 @@ func (r *PostgresPaymentRepository) CreateOrGet(ctx context.Context, p *model.Pa
 		ON CONFLICT (idempotency_key) DO NOTHING`,
 		p.ID, p.OrderID, p.UserID, p.Amount, p.Currency, p.Status, p.IdempotencyKey, p.CustomerEmail, p.CustomerName)
 	if err != nil {
-		return nil, err
+		return nil, translate(err)
 	}
 	return r.get(ctx, "WHERE idempotency_key = $1", p.IdempotencyKey)
 }
@@ -127,7 +127,7 @@ func (r *PostgresPaymentRepository) get(ctx context.Context, where string, arg a
 		return nil, model.ErrNotFound
 	}
 	if err != nil {
-		return nil, fmt.Errorf("query payment: %w", err)
+		return nil, fmt.Errorf("query payment: %w", translate(err))
 	}
 	return p, nil
 }
@@ -313,7 +313,7 @@ func insertRefund(ctx context.Context, tx *sql.Tx, refund *model.Refund) error {
 		INSERT INTO refunds (id, payment_id, amount, reason, status) VALUES ($1, $2, $3, $4, $5)
 		RETURNING created_at`,
 		refund.ID, refund.PaymentID, refund.Amount, refund.Reason, refund.Status).Scan(&refund.CreatedAt); err != nil {
-		return fmt.Errorf("store refund: %w", err)
+		return fmt.Errorf("store refund: %w", translate(err))
 	}
 	return nil
 }
@@ -325,5 +325,15 @@ func updateRefundedStatus(ctx context.Context, tx *sql.Tx, paymentID string) err
 			ELSE $4 END
 		WHERE id = $1 AND status IN ($2, $4)`,
 		paymentID, model.PaymentStatusSucceeded, model.PaymentStatusRefunded, model.PaymentStatusPartiallyRefunded)
+	return err
+}
+
+// translate turns "this value cannot be stored" into an error the client can act
+// on, such as a zero byte in a text. Class 22 of PostgreSQL means wrong data.
+func translate(err error) error {
+	var pqErr *pq.Error
+	if errors.As(err, &pqErr) && pqErr.Code.Class() == "22" {
+		return fmt.Errorf("%w: a value is too long, too large or contains invalid characters", model.ErrInvalid)
+	}
 	return err
 }

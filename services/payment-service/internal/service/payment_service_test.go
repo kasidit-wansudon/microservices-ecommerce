@@ -283,6 +283,27 @@ func TestRefundOfAnOpenPaymentCancelsIt(t *testing.T) {
 	}
 }
 
+func TestTextThatCannotBeStoredIsInvalid(t *testing.T) {
+	s, gw, _ := setup(t)
+	ctx, req := context.Background(), request()
+	id := pay(t, s, req).PaymentID
+	charged := len(gw.charged)
+
+	bad := request()
+	bad.CustomerName = "a\x00b"
+	_, process := s.ProcessPayment(ctx, bad)
+	_, get := s.GetPayment(ctx, "a\x00b")
+	_, refund := s.RefundPayment(ctx, id, &model.RefundRequest{Amount: 1, Reason: "a\x00b"})
+	for what, err := range map[string]error{"customer name": process, "payment ID": get, "reason": refund} {
+		if !errors.Is(err, model.ErrInvalid) {
+			t.Errorf("%s: want ErrInvalid, got %v", what, err)
+		}
+	}
+	if len(gw.charged) != charged || gw.refunded != 0 {
+		t.Errorf("money moved: %d charges, refunded %d", len(gw.charged)-charged, gw.refunded)
+	}
+}
+
 // Stripe refuses to cancel what is cancelled already or was paid meanwhile.
 func TestCancellingAnOpenPaymentTooLate(t *testing.T) {
 	for actual, want := range map[string]struct {

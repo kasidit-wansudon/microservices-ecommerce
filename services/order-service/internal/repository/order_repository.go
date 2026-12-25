@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
@@ -97,7 +98,7 @@ func (r *PostgresOrderRepository) Create(ctx context.Context, order *model.Order
 		order.CustomerName, order.CustomerEmail,
 	)
 	if err != nil {
-		return fmt.Errorf("insert order: %w", err)
+		return fmt.Errorf("insert order: %w", translate(err))
 	}
 
 	itemQuery := `
@@ -109,7 +110,7 @@ func (r *PostgresOrderRepository) Create(ctx context.Context, order *model.Order
 			order.ID, item.ProductID, item.ProductName, item.Quantity, item.UnitPrice, item.TotalPrice,
 		)
 		if err != nil {
-			return fmt.Errorf("insert order item: %w", err)
+			return fmt.Errorf("insert order item: %w", translate(err))
 		}
 	}
 
@@ -138,7 +139,7 @@ func (r *PostgresOrderRepository) GetByID(ctx context.Context, id string) (*mode
 		return nil, model.ErrNotFound
 	}
 	if err != nil {
-		return nil, fmt.Errorf("query order: %w", err)
+		return nil, fmt.Errorf("query order: %w", translate(err))
 	}
 
 	if err := json.Unmarshal(addressJSON, &order.ShippingAddress); err != nil {
@@ -174,7 +175,7 @@ func (r *PostgresOrderRepository) Update(ctx context.Context, order *model.Order
 		order.PaymentID, addressJSON, order.UpdatedAt, order.ID,
 	)
 	if err != nil {
-		return fmt.Errorf("update order: %w", err)
+		return fmt.Errorf("update order: %w", translate(err))
 	}
 
 	rows, err := result.RowsAffected()
@@ -197,7 +198,7 @@ func (r *PostgresOrderRepository) ListByUserID(ctx context.Context, userID strin
 	`
 	rows, err := r.db.QueryContext(ctx, query, userID)
 	if err != nil {
-		return nil, fmt.Errorf("query orders: %w", err)
+		return nil, fmt.Errorf("query orders: %w", translate(err))
 	}
 	defer rows.Close()
 
@@ -248,7 +249,7 @@ func (r *PostgresOrderRepository) Transition(ctx context.Context, id, to, paymen
 		    payment_id = CASE WHEN $3 = '' THEN payment_id ELSE $3 END
 		WHERE id = $1 AND status = ANY($4)`, id, to, paymentID, pq.Array(from))
 	if err != nil {
-		return false, fmt.Errorf("update status: %w", err)
+		return false, fmt.Errorf("update status: %w", translate(err))
 	}
 	rows, err := result.RowsAffected()
 	return rows > 0, err
@@ -262,7 +263,7 @@ func (r *PostgresOrderRepository) getOrderItems(ctx context.Context, orderIDs ..
 	`
 	rows, err := r.db.QueryContext(ctx, query, pq.Array(orderIDs))
 	if err != nil {
-		return nil, fmt.Errorf("query order items: %w", err)
+		return nil, fmt.Errorf("query order items: %w", translate(err))
 	}
 	defer rows.Close()
 
@@ -282,4 +283,14 @@ func (r *PostgresOrderRepository) getOrderItems(ctx context.Context, orderIDs ..
 		return nil, fmt.Errorf("items iteration: %w", err)
 	}
 	return items, nil
+}
+
+// translate turns "this value cannot be stored" into an error the client can act
+// on, such as a zero byte in a text. Class 22 of PostgreSQL means wrong data.
+func translate(err error) error {
+	var pqErr *pq.Error
+	if errors.As(err, &pqErr) && pqErr.Code.Class() == "22" {
+		return fmt.Errorf("%w: a value is too long, too large or contains invalid characters", model.ErrInvalid)
+	}
+	return err
 }

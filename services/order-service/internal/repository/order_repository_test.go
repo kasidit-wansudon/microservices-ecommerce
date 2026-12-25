@@ -3,6 +3,7 @@ package repository
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"os"
 	"testing"
 	"time"
@@ -70,5 +71,25 @@ func TestListNeedsOneConnection(t *testing.T) {
 	}
 	if got := orders[1].Items; len(got) != 2 || got[0].ProductID != "lamp" || got[1].ProductID != "chair" {
 		t.Errorf("items of the older order: %+v", got)
+	}
+}
+
+func TestTextThatCannotBeStoredIsInvalid(t *testing.T) {
+	repo, _ := newTestRepo(t)
+	ctx := context.Background()
+	order := func(name, street string) *model.Order {
+		return &model.Order{ID: uuid.NewString(), UserID: "u", CustomerName: name, ShippingAddress: model.ShippingAddress{Street: street}}
+	}
+	_, get := repo.GetByID(ctx, "a\x00b")
+	_, list := repo.ListByUserID(ctx, "\xff")
+	for what, err := range map[string]error{
+		"order ID":      get,
+		"user ID":       list,
+		"customer name": repo.Create(ctx, order("a\x00b", "")),
+		"address":       repo.Create(ctx, order("Ana", "a\x00b")),
+	} {
+		if !errors.Is(err, model.ErrInvalid) {
+			t.Errorf("%s: want ErrInvalid, got %v", what, err)
+		}
 	}
 }
