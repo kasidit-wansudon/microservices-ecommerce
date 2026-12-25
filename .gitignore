@@ -42,3 +42,7 @@ coverage/
 
 # Build artifacts
 tmp/
+
+# Local agent configuration can hold tokens
+.mcp.json
+.claude/
