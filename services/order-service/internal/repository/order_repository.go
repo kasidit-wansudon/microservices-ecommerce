@@ -149,7 +149,7 @@ func (r *PostgresOrderRepository) GetByID(ctx context.Context, id string) (*mode
 	if err != nil {
 		return nil, err
 	}
-	order.Items = items
+	order.Items = items[id]
 
 	return order, nil
 }
@@ -202,6 +202,7 @@ func (r *PostgresOrderRepository) ListByUserID(ctx context.Context, userID strin
 	defer rows.Close()
 
 	orders := []*model.Order{}
+	var ids []string
 	for rows.Next() {
 		order := &model.Order{}
 		var addressJSON []byte
@@ -217,16 +218,24 @@ func (r *PostgresOrderRepository) ListByUserID(ctx context.Context, userID strin
 			return nil, fmt.Errorf("unmarshal shipping address: %w", err)
 		}
 
-		items, err := r.getOrderItems(ctx, order.ID)
-		if err != nil {
-			return nil, err
-		}
-		order.Items = items
 		orders = append(orders, order)
+		ids = append(ids, order.ID)
 	}
-
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("rows iteration: %w", err)
+	}
+	// Give the connection back before asking for the items. A request that keeps
+	// one while it waits for a second can block the whole pool.
+	if err := rows.Close(); err != nil {
+		return nil, fmt.Errorf("close orders: %w", err)
+	}
+
+	items, err := r.getOrderItems(ctx, ids...)
+	if err != nil {
+		return nil, err
+	}
+	for _, order := range orders {
+		order.Items = items[order.ID]
 	}
 	return orders, nil
 }
@@ -245,26 +254,28 @@ func (r *PostgresOrderRepository) Transition(ctx context.Context, id, to, paymen
 	return rows > 0, err
 }
 
-func (r *PostgresOrderRepository) getOrderItems(ctx context.Context, orderID string) ([]model.OrderItem, error) {
+// getOrderItems returns the items of the given orders by order ID.
+func (r *PostgresOrderRepository) getOrderItems(ctx context.Context, orderIDs ...string) (map[string][]model.OrderItem, error) {
 	query := `
-		SELECT product_id, product_name, quantity, unit_price, total_price
-		FROM order_items WHERE order_id = $1 ORDER BY id
+		SELECT order_id, product_id, product_name, quantity, unit_price, total_price
+		FROM order_items WHERE order_id = ANY($1) ORDER BY id
 	`
-	rows, err := r.db.QueryContext(ctx, query, orderID)
+	rows, err := r.db.QueryContext(ctx, query, pq.Array(orderIDs))
 	if err != nil {
 		return nil, fmt.Errorf("query order items: %w", err)
 	}
 	defer rows.Close()
 
-	var items []model.OrderItem
+	items := map[string][]model.OrderItem{}
 	for rows.Next() {
+		var orderID string
 		var item model.OrderItem
 		if err := rows.Scan(
-			&item.ProductID, &item.ProductName, &item.Quantity, &item.UnitPrice, &item.TotalPrice,
+			&orderID, &item.ProductID, &item.ProductName, &item.Quantity, &item.UnitPrice, &item.TotalPrice,
 		); err != nil {
 			return nil, fmt.Errorf("scan order item: %w", err)
 		}
-		items = append(items, item)
+		items[orderID] = append(items[orderID], item)
 	}
 
 	if err := rows.Err(); err != nil {
