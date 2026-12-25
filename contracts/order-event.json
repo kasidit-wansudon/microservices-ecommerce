@@ -1,0 +1,24 @@
+{
+  "orderId": "5a1f3c1e-0000-4000-8000-000000000001",
+  "userId": "u1",
+  "customerName": "Ana",
+  "customerEmail": "ana@example.com",
+  "items": [
+    { "name": "Lamp", "quantity": 2, "price": 12.5 }
+  ],
+  "subtotal": 25,
+  "tax": 2,
+  "shipping": 5.99,
+  "total": 32.99,
+  "shippingAddress": {
+    "street": "1 Main St",
+    "city": "Bangkok",
+    "state": "BKK",
+    "zipCode": "10110",
+    "country": "TH"
+  },
+  "status": "cancelled",
+  "previousStatus": "confirmed",
+  "cancellationReason": "cancelled on request",
+  "timestamp": "2026-03-12T10:00:00Z"
+}

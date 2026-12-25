@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/lib/pq"
+
 	"github.com/kasidit-wansudon/microservices-ecommerce/services/order-service/internal/model"
 )
 
@@ -16,7 +18,9 @@ type OrderRepository interface {
 	GetByID(ctx context.Context, id string) (*model.Order, error)
 	Update(ctx context.Context, order *model.Order) error
 	ListByUserID(ctx context.Context, userID string) ([]*model.Order, error)
-	UpdateStatus(ctx context.Context, id string, status string) error
+	// Transition changes the status if the current one is in from, and reports
+	// whether it did. A non-empty paymentID is stored as well.
+	Transition(ctx context.Context, id, to, paymentID string, from ...string) (bool, error)
 }
 
 // PostgresOrderRepository implements OrderRepository with PostgreSQL.
@@ -59,6 +63,9 @@ func (r *PostgresOrderRepository) migrate() error {
 		total_price  DECIMAL(12,2) NOT NULL DEFAULT 0
 	);
 
+	ALTER TABLE orders ADD COLUMN IF NOT EXISTS customer_name VARCHAR(255) NOT NULL DEFAULT '';
+	ALTER TABLE orders ADD COLUMN IF NOT EXISTS customer_email VARCHAR(255) NOT NULL DEFAULT '';
+
 	CREATE INDEX IF NOT EXISTS idx_orders_user_id ON orders(user_id);
 	CREATE INDEX IF NOT EXISTS idx_orders_status ON orders(status);
 	CREATE INDEX IF NOT EXISTS idx_order_items_order_id ON order_items(order_id);
@@ -81,12 +88,13 @@ func (r *PostgresOrderRepository) Create(ctx context.Context, order *model.Order
 	}
 
 	orderQuery := `
-		INSERT INTO orders (id, user_id, total_amount, shipping_cost, tax, status, payment_id, shipping_address, created_at, updated_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+		INSERT INTO orders (id, user_id, total_amount, shipping_cost, tax, status, payment_id, shipping_address, created_at, updated_at, customer_name, customer_email)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
 	`
 	_, err = tx.ExecContext(ctx, orderQuery,
 		order.ID, order.UserID, order.TotalAmount, order.ShippingCost, order.Tax,
 		order.Status, order.PaymentID, addressJSON, order.CreatedAt, order.UpdatedAt,
+		order.CustomerName, order.CustomerEmail,
 	)
 	if err != nil {
 		return fmt.Errorf("insert order: %w", err)
@@ -118,15 +126,16 @@ func (r *PostgresOrderRepository) GetByID(ctx context.Context, id string) (*mode
 
 	orderQuery := `
 		SELECT id, user_id, total_amount, shipping_cost, tax, status,
-		       COALESCE(payment_id, ''), shipping_address, created_at, updated_at
+		       COALESCE(payment_id, ''), shipping_address, created_at, updated_at, customer_name, customer_email
 		FROM orders WHERE id = $1
 	`
 	err := r.db.QueryRowContext(ctx, orderQuery, id).Scan(
 		&order.ID, &order.UserID, &order.TotalAmount, &order.ShippingCost, &order.Tax,
 		&order.Status, &order.PaymentID, &addressJSON, &order.CreatedAt, &order.UpdatedAt,
+		&order.CustomerName, &order.CustomerEmail,
 	)
 	if err == sql.ErrNoRows {
-		return nil, fmt.Errorf("order not found: %s", id)
+		return nil, model.ErrNotFound
 	}
 	if err != nil {
 		return nil, fmt.Errorf("query order: %w", err)
@@ -173,7 +182,7 @@ func (r *PostgresOrderRepository) Update(ctx context.Context, order *model.Order
 		return fmt.Errorf("rows affected: %w", err)
 	}
 	if rows == 0 {
-		return fmt.Errorf("order not found: %s", order.ID)
+		return model.ErrNotFound
 	}
 	return nil
 }
@@ -182,7 +191,7 @@ func (r *PostgresOrderRepository) Update(ctx context.Context, order *model.Order
 func (r *PostgresOrderRepository) ListByUserID(ctx context.Context, userID string) ([]*model.Order, error) {
 	query := `
 		SELECT id, user_id, total_amount, shipping_cost, tax, status,
-		       COALESCE(payment_id, ''), shipping_address, created_at, updated_at
+		       COALESCE(payment_id, ''), shipping_address, created_at, updated_at, customer_name, customer_email
 		FROM orders WHERE user_id = $1
 		ORDER BY created_at DESC
 	`
@@ -192,13 +201,14 @@ func (r *PostgresOrderRepository) ListByUserID(ctx context.Context, userID strin
 	}
 	defer rows.Close()
 
-	var orders []*model.Order
+	orders := []*model.Order{}
 	for rows.Next() {
 		order := &model.Order{}
 		var addressJSON []byte
 		if err := rows.Scan(
 			&order.ID, &order.UserID, &order.TotalAmount, &order.ShippingCost, &order.Tax,
 			&order.Status, &order.PaymentID, &addressJSON, &order.CreatedAt, &order.UpdatedAt,
+			&order.CustomerName, &order.CustomerEmail,
 		); err != nil {
 			return nil, fmt.Errorf("scan order: %w", err)
 		}
@@ -221,28 +231,24 @@ func (r *PostgresOrderRepository) ListByUserID(ctx context.Context, userID strin
 	return orders, nil
 }
 
-// UpdateStatus changes only the status of an order.
-func (r *PostgresOrderRepository) UpdateStatus(ctx context.Context, id string, status string) error {
-	query := `UPDATE orders SET status = $1, updated_at = $2 WHERE id = $3`
-	result, err := r.db.ExecContext(ctx, query, status, time.Now(), id)
+// Transition implements OrderRepository.
+func (r *PostgresOrderRepository) Transition(ctx context.Context, id, to, paymentID string, from ...string) (bool, error) {
+	result, err := r.db.ExecContext(ctx, `
+		UPDATE orders
+		SET status = $2, updated_at = NOW(),
+		    payment_id = CASE WHEN $3 = '' THEN payment_id ELSE $3 END
+		WHERE id = $1 AND status = ANY($4)`, id, to, paymentID, pq.Array(from))
 	if err != nil {
-		return fmt.Errorf("update status: %w", err)
+		return false, fmt.Errorf("update status: %w", err)
 	}
-
 	rows, err := result.RowsAffected()
-	if err != nil {
-		return fmt.Errorf("rows affected: %w", err)
-	}
-	if rows == 0 {
-		return fmt.Errorf("order not found: %s", id)
-	}
-	return nil
+	return rows > 0, err
 }
 
 func (r *PostgresOrderRepository) getOrderItems(ctx context.Context, orderID string) ([]model.OrderItem, error) {
 	query := `
 		SELECT product_id, product_name, quantity, unit_price, total_price
-		FROM order_items WHERE order_id = $1
+		FROM order_items WHERE order_id = $1 ORDER BY id
 	`
 	rows, err := r.db.QueryContext(ctx, query, orderID)
 	if err != nil {

@@ -6,10 +6,13 @@ metadata:
   labels:
     app: payment-service
 data:
-  SERVER_PORT: "8083"
+  PORT: "8083"
   GRPC_PORT: "9083"
   DATABASE_URL: "postgres://postgres:postgres@postgres:5432/payments_db?sslmode=disable"
-  REDIS_URL: "redis://redis:6379"
+  RABBITMQ_URL: "amqp://guest:guest@rabbitmq:5672/"
+  # "true": every payment succeeds and no money moves. For real payments set it
+  # to "false" and add the two stripe-... keys to the ecommerce-secrets secret.
+  PAYMENT_SIMULATION: "true"
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -42,6 +45,19 @@ spec:
           envFrom:
             - configMapRef:
                 name: payment-service-config
+          env:
+            - name: STRIPE_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: ecommerce-secrets
+                  key: stripe-secret-key
+                  optional: true
+            - name: STRIPE_WEBHOOK_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: ecommerce-secrets
+                  key: stripe-webhook-secret
+                  optional: true
           resources:
             requests:
               cpu: 100m

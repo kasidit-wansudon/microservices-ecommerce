@@ -3,6 +3,7 @@ import {
   Get,
   Put,
   Param,
+  ParseUUIDPipe,
   Body,
   UseGuards,
   Request,
@@ -37,7 +38,7 @@ export class UserController {
   @Get(':id')
   @UseGuards(JwtAuthGuard, RolesGuard)
   @Roles(UserRole.ADMIN)
-  async getUserById(@Param('id') id: string) {
+  async getUserById(@Param('id', ParseUUIDPipe) id: string) {
     const user = await this.userService.findById(id);
     const { password, ...result } = user;
     return result;

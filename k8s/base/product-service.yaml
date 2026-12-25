@@ -6,11 +6,9 @@ metadata:
   labels:
     app: product-service
 data:
-  SERVER_PORT: "8081"
+  PORT: "8081"
   GRPC_PORT: "9081"
   DATABASE_URL: "postgres://postgres:postgres@postgres:5432/products_db?sslmode=disable"
-  REDIS_URL: "redis://redis:6379"
-  ELASTICSEARCH_URL: "http://elasticsearch:9200"
 ---
 apiVersion: apps/v1
 kind: Deployment

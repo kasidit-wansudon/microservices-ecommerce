@@ -1,12 +1,12 @@
 package middleware
 
 import (
-	"context"
-	"fmt"
 	"net/http"
+	"strconv"
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -26,65 +26,48 @@ func DefaultRateLimiterConfig() RateLimiterConfig {
 	}
 }
 
-// RateLimiterMiddleware returns a Gin middleware that enforces rate limiting
-// using a Redis-backed sliding window approach. Each client is identified by
-// IP address. When the limit is exceeded, a 429 Too Many Requests response
-// is returned.
+// slidingWindow drops expired entries, counts the rest and records the request
+// only when it is allowed, all in one atomic step.
+var slidingWindow = redis.NewScript(`
+redis.call('ZREMRANGEBYSCORE', KEYS[1], 0, ARGV[1])
+local count = redis.call('ZCARD', KEYS[1])
+if count >= tonumber(ARGV[4]) then
+  return -1
+end
+redis.call('ZADD', KEYS[1], ARGV[2], ARGV[3])
+redis.call('PEXPIRE', KEYS[1], ARGV[5])
+return count + 1
+`)
+
+// RateLimiterMiddleware returns a Gin middleware that enforces a Redis-backed
+// sliding window per client IP. Above the limit it answers 429. If Redis is
+// unavailable, requests pass (fail open).
 func RateLimiterMiddleware(rdb *redis.Client, cfg RateLimiterConfig) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		ctx := context.Background()
-
-		// Identify client by IP, or by API key if provided.
-		clientID := c.ClientIP()
-		if apiKey := c.GetHeader("X-API-Key"); apiKey != "" {
-			clientID = "apikey:" + apiKey
-		}
-
-		key := fmt.Sprintf("ratelimit:%s", clientID)
 		now := time.Now().UnixMilli()
-		windowStart := now - cfg.Window.Milliseconds()
+		window := cfg.Window.Milliseconds()
 
-		pipe := rdb.Pipeline()
-
-		// Remove entries outside the current window.
-		pipe.ZRemRangeByScore(ctx, key, "0", fmt.Sprintf("%d", windowStart))
-
-		// Count current entries in the window.
-		countCmd := pipe.ZCard(ctx, key)
-
-		// Add the current request timestamp.
-		pipe.ZAdd(ctx, key, redis.Z{
-			Score:  float64(now),
-			Member: fmt.Sprintf("%d", now),
-		})
-
-		// Set expiry on the key so it auto-cleans up.
-		pipe.Expire(ctx, key, cfg.Window+time.Second)
-
-		_, err := pipe.Exec(ctx)
+		used, err := slidingWindow.Run(c.Request.Context(), rdb,
+			[]string{"ratelimit:" + c.ClientIP()},
+			now-window, now, uuid.NewString(), cfg.MaxRequests, window,
+		).Int()
 		if err != nil {
-			// If Redis is unavailable, allow the request (fail open).
 			c.Next()
 			return
 		}
 
-		count := countCmd.Val()
-		if count >= int64(cfg.MaxRequests) {
+		c.Header("X-RateLimit-Limit", strconv.Itoa(cfg.MaxRequests))
+		c.Header("X-RateLimit-Reset", strconv.FormatInt(time.Now().Add(cfg.Window).Unix(), 10))
+		if used < 0 {
+			c.Header("X-RateLimit-Remaining", "0")
+			c.Header("Retry-After", strconv.Itoa(int(cfg.Window.Seconds())))
 			c.AbortWithStatusJSON(http.StatusTooManyRequests, gin.H{
 				"error":       "rate limit exceeded",
 				"retry_after": cfg.Window.Seconds(),
 			})
 			return
 		}
-
-		// Set rate limit headers.
-		remaining := int64(cfg.MaxRequests) - count - 1
-		if remaining < 0 {
-			remaining = 0
-		}
-		c.Header("X-RateLimit-Limit", fmt.Sprintf("%d", cfg.MaxRequests))
-		c.Header("X-RateLimit-Remaining", fmt.Sprintf("%d", remaining))
-		c.Header("X-RateLimit-Reset", fmt.Sprintf("%d", time.Now().Add(cfg.Window).Unix()))
+		c.Header("X-RateLimit-Remaining", strconv.Itoa(cfg.MaxRequests-used))
 
 		c.Next()
 	}

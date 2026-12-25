@@ -5,6 +5,7 @@
 *.so
 *.dylib
 *.bin
+bin/
 
 # Go
 vendor/
@@ -14,6 +15,7 @@ vendor/
 node_modules/
 dist/
 .npm
+!package-lock.json
 *.tsbuildinfo
 
 # IDE
@@ -31,6 +33,7 @@ Thumbs.db
 .env
 .env.local
 .env.*.local
+!.env.example
 
 # Logs
 *.log
@@ -46,3 +49,6 @@ tmp/
 # Local agent configuration can hold tokens
 .mcp.json
 .claude/
+
+# Helm values with secrets
+values.local.yaml

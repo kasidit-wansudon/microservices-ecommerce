@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"fmt"
 	"log"
 	"net/http"
@@ -14,16 +13,16 @@ import (
 
 	"github.com/gin-gonic/gin"
 	_ "github.com/lib/pq"
-	"github.com/redis/go-redis/v9"
-	"github.com/streadway/amqp"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 
+	"github.com/kasidit-wansudon/microservices-ecommerce/services/order-service/internal/client"
 	"github.com/kasidit-wansudon/microservices-ecommerce/services/order-service/internal/config"
+	"github.com/kasidit-wansudon/microservices-ecommerce/services/order-service/internal/events"
 	ordergrpc "github.com/kasidit-wansudon/microservices-ecommerce/services/order-service/internal/grpc"
 	"github.com/kasidit-wansudon/microservices-ecommerce/services/order-service/internal/handler"
 	"github.com/kasidit-wansudon/microservices-ecommerce/services/order-service/internal/middleware"
-	"github.com/kasidit-wansudon/microservices-ecommerce/services/order-service/internal/model"
 	"github.com/kasidit-wansudon/microservices-ecommerce/services/order-service/internal/repository"
-	"github.com/kasidit-wansudon/microservices-ecommerce/services/order-service/internal/saga"
 	"github.com/kasidit-wansudon/microservices-ecommerce/services/order-service/internal/service"
 )
 
@@ -46,38 +45,6 @@ func main() {
 	}
 	log.Println("connected to PostgreSQL")
 
-	// ---------- Redis ----------
-	rdb := redis.NewClient(&redis.Options{
-		Addr: cfg.RedisURL,
-	})
-	defer rdb.Close()
-
-	if err := rdb.Ping(context.Background()).Err(); err != nil {
-		log.Printf("warning: redis ping failed: %v (continuing without cache)", err)
-	} else {
-		log.Println("connected to Redis")
-	}
-
-	// ---------- RabbitMQ ----------
-	rabbitConn, err := amqp.Dial(cfg.RabbitMQURL)
-	if err != nil {
-		log.Printf("warning: failed to connect to RabbitMQ: %v (continuing without events)", err)
-	} else {
-		defer rabbitConn.Close()
-		log.Println("connected to RabbitMQ")
-	}
-
-	var publisher saga.EventPublisher
-	if rabbitConn != nil {
-		ch, err := rabbitConn.Channel()
-		if err != nil {
-			log.Printf("warning: failed to open RabbitMQ channel: %v", err)
-		} else {
-			defer ch.Close()
-			publisher = NewRabbitMQPublisher(ch)
-		}
-	}
-
 	// ---------- Repository ----------
 	repo, err := repository.NewPostgresOrderRepository(db)
 	if err != nil {
@@ -85,11 +52,28 @@ func main() {
 	}
 
 	// ---------- External service clients ----------
-	productClient := NewStubProductClient()
-	paymentClient := NewStubPaymentClient()
+	productConn, err := dial(cfg.ProductServiceGRPC)
+	if err != nil {
+		log.Fatalf("product service address: %v", err)
+	}
+	defer productConn.Close()
+	paymentConn, err := dial(cfg.PaymentServiceGRPC)
+	if err != nil {
+		log.Fatalf("payment service address: %v", err)
+	}
+	defer paymentConn.Close()
+
+	publisher := events.NewPublisher(cfg.RabbitMQURL, "order_events")
+	defer publisher.Close()
 
 	// ---------- Service layer ----------
-	orderService := service.NewOrderService(repo, productClient, paymentClient, publisher)
+	orderService := service.NewOrderService(repo, client.NewProductClient(productConn), client.NewPaymentClient(paymentConn), publisher)
+
+	consumerCtx, stopConsumer := context.WithCancel(context.Background())
+	defer stopConsumer()
+	go events.ConsumePayments(consumerCtx, cfg.RabbitMQURL, func(ctx context.Context, ev events.PaymentEvent) error {
+		return orderService.HandlePayment(ctx, ev.OrderID, ev.PaymentID, ev.Status == "succeeded", ev.FailureReason)
+	})
 
 	// ---------- HTTP server (Gin) ----------
 	gin.SetMode(gin.ReleaseMode)
@@ -109,26 +93,23 @@ func main() {
 		Addr:         ":" + cfg.Port,
 		Handler:      router,
 		ReadTimeout:  10 * time.Second,
-		WriteTimeout: 10 * time.Second,
+		WriteTimeout: 60 * time.Second,
 		IdleTimeout:  30 * time.Second,
 	}
 
 	// ---------- gRPC server ----------
-	grpcServer := ordergrpc.NewOrderGRPCServer(orderService)
+	grpcServer, err := ordergrpc.StartGRPCServer(cfg.GRPCPort, orderService)
+	if err != nil {
+		log.Fatalf("failed to start gRPC server: %v", err)
+	}
 
 	// ---------- Start servers ----------
-	errCh := make(chan error, 2)
+	errCh := make(chan error, 1)
 
 	go func() {
 		log.Printf("HTTP server listening on :%s", cfg.Port)
 		if err := httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			errCh <- fmt.Errorf("HTTP server error: %w", err)
-		}
-	}()
-
-	go func() {
-		if err := grpcServer.Start(cfg.GRPCPort); err != nil {
-			errCh <- fmt.Errorf("gRPC server error: %w", err)
 		}
 	}()
 
@@ -143,101 +124,20 @@ func main() {
 		log.Printf("server error: %v, shutting down", err)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second) // let running sagas finish
 	defer cancel()
 
 	if err := httpServer.Shutdown(ctx); err != nil {
 		log.Printf("HTTP server shutdown error: %v", err)
 	}
 
+	grpcServer.GracefulStop()
+
 	log.Println("order-service stopped")
 }
 
-// ============================================================
-// RabbitMQ event publisher
-// ============================================================
-
-// RabbitMQPublisher publishes order events to a RabbitMQ exchange.
-type RabbitMQPublisher struct {
-	channel *amqp.Channel
-}
-
-// NewRabbitMQPublisher creates a new publisher and declares the exchange.
-func NewRabbitMQPublisher(ch *amqp.Channel) *RabbitMQPublisher {
-	// Declare a topic exchange for order events.
-	if err := ch.ExchangeDeclare(
-		"order_events", // name
-		"topic",        // kind
-		true,           // durable
-		false,          // auto-deleted
-		false,          // internal
-		false,          // no-wait
-		nil,            // args
-	); err != nil {
-		log.Printf("warning: failed to declare exchange: %v", err)
-	}
-	return &RabbitMQPublisher{channel: ch}
-}
-
-// Publish serializes the payload to JSON and publishes it to the order_events exchange.
-func (p *RabbitMQPublisher) Publish(_ context.Context, event string, payload interface{}) error {
-	body, err := json.Marshal(payload)
-	if err != nil {
-		return fmt.Errorf("marshal event payload: %w", err)
-	}
-
-	return p.channel.Publish(
-		"order_events", // exchange
-		event,          // routing key (e.g. "order.created")
-		false,          // mandatory
-		false,          // immediate
-		amqp.Publishing{
-			ContentType:  "application/json",
-			Body:         body,
-			DeliveryMode: amqp.Persistent,
-			Timestamp:    time.Now(),
-		},
-	)
-}
-
-// ============================================================
-// Stub service clients (replace with real gRPC clients)
-// ============================================================
-
-// StubProductClient is a placeholder product-service client that always succeeds.
-type StubProductClient struct{}
-
-// NewStubProductClient creates a stub product client.
-func NewStubProductClient() *StubProductClient { return &StubProductClient{} }
-
-func (c *StubProductClient) ValidateInventory(_ context.Context, _ []model.OrderItem) error {
-	log.Println("[stub] ValidateInventory: OK")
-	return nil
-}
-
-func (c *StubProductClient) ReserveInventory(_ context.Context, orderID string, _ []model.OrderItem) error {
-	log.Printf("[stub] ReserveInventory for order %s: OK", orderID)
-	return nil
-}
-
-func (c *StubProductClient) ReleaseInventory(_ context.Context, orderID string, _ []model.OrderItem) error {
-	log.Printf("[stub] ReleaseInventory for order %s: OK", orderID)
-	return nil
-}
-
-// StubPaymentClient is a placeholder payment-service client that always succeeds.
-type StubPaymentClient struct{}
-
-// NewStubPaymentClient creates a stub payment client.
-func NewStubPaymentClient() *StubPaymentClient { return &StubPaymentClient{} }
-
-func (c *StubPaymentClient) ProcessPayment(_ context.Context, orderID string, _ string, amount float64) (string, error) {
-	paymentID := fmt.Sprintf("pay_%s", orderID[:8])
-	log.Printf("[stub] ProcessPayment for order %s amount %.2f: payment_id=%s", orderID, amount, paymentID)
-	return paymentID, nil
-}
-
-func (c *StubPaymentClient) RefundPayment(_ context.Context, paymentID string) error {
-	log.Printf("[stub] RefundPayment %s: OK", paymentID)
-	return nil
+// dial prepares a connection inside the cluster's network. It is established
+// when it is first used, so the services can start in any order.
+func dial(addr string) (*grpc.ClientConn, error) {
+	return grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
 }

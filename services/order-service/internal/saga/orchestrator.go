@@ -2,6 +2,7 @@ package saga
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"time"
@@ -10,6 +11,8 @@ import (
 	"github.com/kasidit-wansudon/microservices-ecommerce/services/order-service/internal/repository"
 )
 
+const compensationTimeout = 30 * time.Second
+
 // ---------- Saga framework types ----------
 
 // SagaStatus represents the final outcome of a saga execution.
@@ -17,7 +20,6 @@ type SagaStatus string
 
 const (
 	SagaStatusCompleted    SagaStatus = "completed"
-	SagaStatusFailed       SagaStatus = "failed"
 	SagaStatusCompensated  SagaStatus = "compensated"
 	SagaStatusCompenseFail SagaStatus = "compensate_failed"
 )
@@ -69,7 +71,6 @@ func (o *SagaOrchestrator) Execute(ctx context.Context) *SagaResult {
 
 		if err := step.Execute(ctx); err != nil {
 			log.Printf("[saga:%s] step %q failed: %v", o.name, step.Name(), err)
-			result.Status = SagaStatusFailed
 			result.Error = fmt.Errorf("step %q failed: %w", step.Name(), err)
 			result.FailedStep = step.Name()
 
@@ -91,6 +92,12 @@ func (o *SagaOrchestrator) Execute(ctx context.Context) *SagaResult {
 func (o *SagaOrchestrator) compensate(ctx context.Context, result *SagaResult) {
 	log.Printf("[saga:%s] starting compensation for %d completed steps", o.name, len(result.CompletedSteps))
 
+	// Undoing has to work even if the saga failed because its time ran out.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), compensationTimeout)
+	defer cancel()
+
+	result.Status = SagaStatusCompensated
+
 	for i := len(result.CompletedSteps) - 1; i >= 0; i-- {
 		stepName := result.CompletedSteps[i]
 		step := o.steps[i]
@@ -99,14 +106,10 @@ func (o *SagaOrchestrator) compensate(ctx context.Context, result *SagaResult) {
 		if err := step.Compensate(ctx); err != nil {
 			log.Printf("[saga:%s] compensation for step %q failed: %v", o.name, stepName, err)
 			result.Status = SagaStatusCompenseFail
-			result.Error = fmt.Errorf("compensation failed for %q: %w (original: %v)", stepName, err, result.Error)
-			return
+			result.Error = errors.Join(result.Error, fmt.Errorf("compensation failed for %q: %w", stepName, err))
+			continue // the other steps still have to be undone
 		}
 		log.Printf("[saga:%s] compensation for step %q succeeded", o.name, stepName)
-	}
-
-	if result.Status == SagaStatusFailed {
-		result.Status = SagaStatusCompensated
 	}
 }
 
@@ -114,29 +117,41 @@ func (o *SagaOrchestrator) compensate(ctx context.Context, result *SagaResult) {
 
 // ProductServiceClient abstracts calls to the product service.
 type ProductServiceClient interface {
+	// Quote fills in name and price from the catalogue.
+	Quote(ctx context.Context, items []model.CreateOrderItem) ([]model.OrderItem, error)
 	// ValidateInventory checks whether all items have sufficient stock.
 	ValidateInventory(ctx context.Context, items []model.OrderItem) error
 	// ReserveInventory reserves stock for the given items.
 	ReserveInventory(ctx context.Context, orderID string, items []model.OrderItem) error
-	// ReleaseInventory releases previously reserved stock.
-	ReleaseInventory(ctx context.Context, orderID string, items []model.OrderItem) error
+	// ReleaseInventory puts back whatever the order reserved. It has to be safe to
+	// repeat and safe to call if nothing was reserved.
+	ReleaseInventory(ctx context.Context, orderID string) error
 }
 
 // ---------- Payment service client interface ----------
 
+// PaymentResult is the outcome of a charge that was not refused.
+type PaymentResult struct {
+	PaymentID string
+	// Completed is false while the customer still has to finish the payment, for
+	// which the browser needs ClientSecret.
+	Completed    bool
+	ClientSecret string
+}
+
 // PaymentServiceClient abstracts calls to the payment service.
 type PaymentServiceClient interface {
 	// ProcessPayment charges the customer for the order.
-	ProcessPayment(ctx context.Context, orderID string, userID string, amount float64) (paymentID string, err error)
-	// RefundPayment refunds a previously processed payment.
-	RefundPayment(ctx context.Context, paymentID string) error
+	ProcessPayment(ctx context.Context, order *model.Order, paymentMethodID string) (*PaymentResult, error)
+	// RefundPayment refunds or cancels a payment. It has to be safe to repeat.
+	RefundPayment(ctx context.Context, paymentID, reason string) error
 }
 
 // ---------- Event publisher interface ----------
 
 // EventPublisher abstracts event publishing (e.g. RabbitMQ).
 type EventPublisher interface {
-	Publish(ctx context.Context, event string, payload interface{}) error
+	Publish(ctx context.Context, routingKey string, payload any) error
 }
 
 // ---------- Concrete saga steps ----------
@@ -168,82 +183,77 @@ type ReserveInventoryStep struct {
 func (s *ReserveInventoryStep) Name() string { return "reserve_inventory" }
 
 func (s *ReserveInventoryStep) Execute(ctx context.Context) error {
-	return s.productClient.ReserveInventory(ctx, s.orderID, s.items)
+	err := s.productClient.ReserveInventory(ctx, s.orderID, s.items)
+	if err != nil {
+		// The answer may have been lost after the stock was taken.
+		if relErr := s.Compensate(context.WithoutCancel(ctx)); relErr != nil {
+			log.Printf("releasing after a failed reservation of order %s: %v", s.orderID, relErr)
+		}
+	}
+	return err
 }
 
 func (s *ReserveInventoryStep) Compensate(ctx context.Context) error {
 	log.Printf("[compensate] releasing inventory for order %s", s.orderID)
-	return s.productClient.ReleaseInventory(ctx, s.orderID, s.items)
+	return s.productClient.ReleaseInventory(ctx, s.orderID)
 }
 
 // ProcessPaymentStep charges the customer and stores the payment ID on the order.
 type ProcessPaymentStep struct {
-	paymentClient PaymentServiceClient
-	order         *model.Order
+	paymentClient   PaymentServiceClient
+	order           *model.Order
+	paymentMethodID string
 }
 
 func (s *ProcessPaymentStep) Name() string { return "process_payment" }
 
 func (s *ProcessPaymentStep) Execute(ctx context.Context) error {
-	paymentID, err := s.paymentClient.ProcessPayment(ctx, s.order.ID, s.order.UserID, s.order.TotalAmount)
+	result, err := s.paymentClient.ProcessPayment(ctx, s.order, s.paymentMethodID)
 	if err != nil {
-		return fmt.Errorf("payment processing failed: %w", err)
+		return fmt.Errorf("payment failed: %w", err)
 	}
-	s.order.PaymentID = paymentID
-	s.order.Status = model.OrderStatusPaid
+	s.order.PaymentID = result.PaymentID
+	s.order.PaymentClientSecret = result.ClientSecret
+	s.order.Status = model.OrderStatusPaymentProcessing
+	if result.Completed {
+		s.order.Status = model.OrderStatusConfirmed
+	}
 	return nil
 }
 
 func (s *ProcessPaymentStep) Compensate(ctx context.Context) error {
-	if s.order.PaymentID == "" {
-		return nil
-	}
 	log.Printf("[compensate] refunding payment %s for order %s", s.order.PaymentID, s.order.ID)
-	return s.paymentClient.RefundPayment(ctx, s.order.PaymentID)
+	return s.paymentClient.RefundPayment(ctx, s.order.PaymentID, "order could not be completed")
 }
 
-// ConfirmOrderStep persists the final order state and publishes an event.
+// ConfirmOrderStep persists the result: confirmed, or waiting for the payment.
 type ConfirmOrderStep struct {
-	repo      repository.OrderRepository
-	publisher EventPublisher
-	order     *model.Order
+	repo  repository.OrderRepository
+	order *model.Order
 }
 
 func (s *ConfirmOrderStep) Name() string { return "confirm_order" }
 
 func (s *ConfirmOrderStep) Execute(ctx context.Context) error {
-	s.order.Status = model.OrderStatusConfirmed
-	s.order.UpdatedAt = time.Now()
-
 	if err := s.repo.Update(ctx, s.order); err != nil {
 		return fmt.Errorf("confirm order in database: %w", err)
-	}
-
-	if s.publisher != nil {
-		if err := s.publisher.Publish(ctx, "order.confirmed", s.order); err != nil {
-			log.Printf("[confirm_order] failed to publish event: %v", err)
-			// Non-fatal: order is already confirmed in DB.
-		}
 	}
 	return nil
 }
 
-func (s *ConfirmOrderStep) Compensate(ctx context.Context) error {
-	log.Printf("[compensate] reverting order %s to cancelled", s.order.ID)
-	s.order.Status = model.OrderStatusCancelled
-	s.order.UpdatedAt = time.Now()
-	return s.repo.Update(ctx, s.order)
-}
+// Compensate does nothing: this is the last step, and the caller marks a failed
+// order as cancelled.
+func (s *ConfirmOrderStep) Compensate(context.Context) error { return nil }
 
 // ---------- CreateOrderSaga builder ----------
 
 // CreateOrderSagaParams groups everything needed to build the saga.
 type CreateOrderSagaParams struct {
-	Order         *model.Order
-	ProductClient ProductServiceClient
-	PaymentClient PaymentServiceClient
-	Repo          repository.OrderRepository
-	Publisher     EventPublisher
+	Order           *model.Order
+	PaymentMethodID string
+	ProductClient   ProductServiceClient
+	PaymentClient   PaymentServiceClient
+	Repo            repository.OrderRepository
 }
 
 // NewCreateOrderSaga constructs a SagaOrchestrator configured with the four
@@ -252,7 +262,7 @@ type CreateOrderSagaParams struct {
 //  1. Validate inventory (read-only check)
 //  2. Reserve inventory  (compensate: release)
 //  3. Process payment    (compensate: refund)
-//  4. Confirm order      (compensate: cancel)
+//  4. Confirm order
 func NewCreateOrderSaga(p CreateOrderSagaParams) *SagaOrchestrator {
 	steps := []SagaStep{
 		&ValidateInventoryStep{
@@ -265,13 +275,13 @@ func NewCreateOrderSaga(p CreateOrderSagaParams) *SagaOrchestrator {
 			items:         p.Order.Items,
 		},
 		&ProcessPaymentStep{
-			paymentClient: p.PaymentClient,
-			order:         p.Order,
+			paymentClient:   p.PaymentClient,
+			order:           p.Order,
+			paymentMethodID: p.PaymentMethodID,
 		},
 		&ConfirmOrderStep{
-			repo:      p.Repo,
-			publisher: p.Publisher,
-			order:     p.Order,
+			repo:  p.Repo,
+			order: p.Order,
 		},
 	}
 

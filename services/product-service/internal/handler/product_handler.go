@@ -1,10 +1,13 @@
 package handler
 
 import (
+	"errors"
+	"log"
 	"net/http"
 
 	"github.com/gin-gonic/gin"
 
+	"github.com/kasidit-wansudon/microservices-ecommerce/services/product-service/internal/middleware"
 	"github.com/kasidit-wansudon/microservices-ecommerce/services/product-service/internal/model"
 	"github.com/kasidit-wansudon/microservices-ecommerce/services/product-service/internal/service"
 )
@@ -25,15 +28,17 @@ func (h *ProductHandler) RegisterRoutes(r *gin.Engine) {
 
 	v1 := r.Group("/api/v1")
 	{
-		v1.POST("/products", h.CreateProduct)
 		v1.GET("/products", h.ListProducts)
 		v1.GET("/products/search", h.SearchProducts)
 		v1.GET("/products/:id", h.GetProduct)
-		v1.PUT("/products/:id", h.UpdateProduct)
-		v1.DELETE("/products/:id", h.DeleteProduct)
 
 		v1.GET("/categories", h.ListCategories)
-		v1.POST("/categories", h.CreateCategory)
+
+		admin := v1.Group("", middleware.RequireAdmin())
+		admin.POST("/products", h.CreateProduct)
+		admin.PUT("/products/:id", h.UpdateProduct)
+		admin.DELETE("/products/:id", h.DeleteProduct)
+		admin.POST("/categories", h.CreateCategory)
 	}
 }
 
@@ -55,7 +60,7 @@ func (h *ProductHandler) CreateProduct(c *gin.Context) {
 
 	product, err := h.service.CreateProduct(c.Request.Context(), req)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		respondError(c, err)
 		return
 	}
 
@@ -68,11 +73,7 @@ func (h *ProductHandler) GetProduct(c *gin.Context) {
 
 	product, err := h.service.GetProduct(c.Request.Context(), id)
 	if err != nil {
-		if err.Error() == "product not found" {
-			c.JSON(http.StatusNotFound, gin.H{"error": "product not found"})
-			return
-		}
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		respondError(c, err)
 		return
 	}
 
@@ -89,7 +90,7 @@ func (h *ProductHandler) ListProducts(c *gin.Context) {
 
 	result, err := h.service.ListProducts(c.Request.Context(), params)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		respondError(c, err)
 		return
 	}
 
@@ -108,11 +109,7 @@ func (h *ProductHandler) UpdateProduct(c *gin.Context) {
 
 	product, err := h.service.UpdateProduct(c.Request.Context(), id, req)
 	if err != nil {
-		if err.Error() == "product not found" {
-			c.JSON(http.StatusNotFound, gin.H{"error": "product not found"})
-			return
-		}
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		respondError(c, err)
 		return
 	}
 
@@ -124,11 +121,7 @@ func (h *ProductHandler) DeleteProduct(c *gin.Context) {
 	id := c.Param("id")
 
 	if err := h.service.DeleteProduct(c.Request.Context(), id); err != nil {
-		if err.Error() == "failed to delete product: product not found" {
-			c.JSON(http.StatusNotFound, gin.H{"error": "product not found"})
-			return
-		}
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		respondError(c, err)
 		return
 	}
 
@@ -147,7 +140,7 @@ func (h *ProductHandler) SearchProducts(c *gin.Context) {
 
 	result, err := h.service.SearchProducts(c.Request.Context(), query, params)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		respondError(c, err)
 		return
 	}
 
@@ -164,7 +157,7 @@ func (h *ProductHandler) CreateCategory(c *gin.Context) {
 
 	category, err := h.service.CreateCategory(c.Request.Context(), req)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		respondError(c, err)
 		return
 	}
 
@@ -175,9 +168,25 @@ func (h *ProductHandler) CreateCategory(c *gin.Context) {
 func (h *ProductHandler) ListCategories(c *gin.Context) {
 	categories, err := h.service.ListCategories(c.Request.Context())
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		respondError(c, err)
 		return
 	}
 
 	c.JSON(http.StatusOK, gin.H{"categories": categories})
+}
+
+// respondError maps an error to the matching HTTP status. Internal details go to
+// the log, not to the client.
+func respondError(c *gin.Context, err error) {
+	switch {
+	case errors.Is(err, model.ErrInvalid):
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+	case errors.Is(err, model.ErrNotFound):
+		c.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
+	case errors.Is(err, model.ErrConflict):
+		c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
+	default:
+		log.Printf("%s %s: %v", c.Request.Method, c.Request.URL.Path, err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "internal server error"})
+	}
 }

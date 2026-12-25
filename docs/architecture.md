@@ -1,46 +1,48 @@
-# Architecture Documentation
+# Architecture
 
-## Overview
+## Services and data
 
-This platform follows a **microservices architecture** with the following key design decisions:
+Each service owns its database and nobody else reads it: `products_db`, `orders_db`, `payments_db`, `users_db`. The notification service has none. Redis is only used by the gateway, to count requests.
 
-### Database per Service
-Each service owns its data store, ensuring loose coupling and independent deployment:
-- Product Service → PostgreSQL (products_db) + Elasticsearch
-- Order Service → PostgreSQL (orders_db)
-- Payment Service → PostgreSQL (payments_db)
-- User Service → PostgreSQL (users_db)
+Services create or extend their tables when they start.
 
-### Communication Patterns
+## Synchronous calls (gRPC)
 
-#### Synchronous (gRPC)
-Used for request/response interactions where the caller needs an immediate response:
-- Order Service → Product Service (inventory checks)
-- Order Service → Payment Service (payment processing)
+The order service calls the product and the payment service, see `proto/`. The generated code is checked in under `internal/pb`, so that each service can be built from its own folder.
 
-#### Asynchronous (RabbitMQ)
-Used for event-driven workflows where eventual consistency is acceptable:
-- Order events → Notification Service
-- Payment events → Notification Service
+Every call that changes something can be repeated safely, because after a timeout nobody knows whether it was carried out:
 
-### Saga Pattern
-The Order Service implements an orchestration-based saga for the order creation workflow. This ensures data consistency across services without distributed transactions (2PC).
+- `ReserveInventory` and `ReleaseInventory` keep one row per order and product.
+- `ProcessPayment` has an idempotency key, stored under a unique index before Stripe is asked. Stripe gets a key as well.
+- `RefundPayment` with amount 0 means "everything that is left". Refunds are recorded under a lock, so parallel ones cannot exceed the payment.
 
-### API Gateway
-A custom Go reverse proxy handles:
-- Request routing to appropriate services
-- JWT authentication
-- Rate limiting via Redis
-- Circuit breaker for fault tolerance
+## Events (RabbitMQ)
 
-## Deployment
+| Exchange | Key | Sent when | Read by |
+|---|---|---|---|
+| `order_events` | `order.confirmed` | paid and reserved | notification |
+| `order_events` | `order.updated` | shipping, delivered | notification |
+| `order_events` | `order.cancelled` | cancelled after it had been accepted | notification |
+| `payment_events` | `payment.succeeded`, `payment.failed` | Stripe has decided | notification, order |
 
-### Local Development
-Docker Compose runs all 12 containers with proper dependency ordering and health checks.
+The formats are in `contracts/`. Senders wait for the broker's confirmation. The notification service tries a message four times, then moves it to `notification.<key>.dlq`.
 
-### Production (Kubernetes)
-Helm charts provide parameterized deployment with:
-- HorizontalPodAutoscaler for auto-scaling
-- Resource limits and requests
-- Liveness and readiness probes
-- Ingress for external traffic routing
+## Order status
+
+```
+pending ──► confirmed ──► shipping ──► delivered
+   │            │
+   ├──► payment_processing ──► confirmed
+   │            │
+   └────────────┴──► cancelled
+```
+
+Cancelling is possible until the order ships. It claims the order first, then refunds, then returns the stock. If the refund fails, the order goes back to its previous status and the request can be repeated.
+
+## Identity
+
+The gateway verifies the access token (HS256, 15 minutes), removes any `X-User-*` header the client sent, and sets `X-User-ID`, `X-User-Role` and `X-User-Email` for the services. Products are written by administrators; orders and payments are shown to their owner and to administrators. The user service checks the token itself.
+
+## Failure handling in the gateway
+
+After five errors in a row a service is not called for 30 seconds; then a single request tests whether it is back. If Redis is down, requests are let through without a limit.

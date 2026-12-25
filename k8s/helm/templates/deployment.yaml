@@ -8,7 +8,9 @@ metadata:
   labels:
     {{- include "ecommerce.serviceLabels" (dict "name" $service.name "context" $) | nindent 4 }}
 spec:
+  {{- if not $service.autoscaling.enabled }}
   replicas: {{ $service.replicas }}
+  {{- end }}
   selector:
     matchLabels:
       {{- include "ecommerce.serviceSelectorLabels" (dict "name" $service.name "context" $) | nindent 6 }}
@@ -18,6 +20,7 @@ spec:
         {{- include "ecommerce.serviceSelectorLabels" (dict "name" $service.name "context" $) | nindent 8 }}
       annotations:
         checksum/config: {{ toJson $service.env | sha256sum }}
+        checksum/secrets: {{ toJson $.Values.secrets | sha256sum }}
     spec:
       containers:
         - name: {{ $service.name }}
@@ -35,6 +38,16 @@ spec:
           envFrom:
             - configMapRef:
                 name: {{ $service.name }}-config
+          {{- if $service.secretEnv }}
+          env:
+            {{- range $envKey, $secretKey := $service.secretEnv }}
+            - name: {{ $envKey }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "ecommerce.secretName" $ }}
+                  key: {{ $secretKey }}
+            {{- end }}
+          {{- end }}
           resources:
             requests:
               cpu: {{ $service.resources.requests.cpu }}

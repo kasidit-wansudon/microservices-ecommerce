@@ -7,6 +7,8 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+
+	"github.com/kasidit-wansudon/microservices-ecommerce/api-gateway/internal/proxy"
 )
 
 // CircuitState represents the state of a circuit breaker.
@@ -57,6 +59,7 @@ type serviceCircuit struct {
 	state           CircuitState
 	failures        int
 	lastFailureTime time.Time
+	probing         bool
 }
 
 // CircuitBreaker manages circuit breakers for multiple backend services.
@@ -109,11 +112,16 @@ func (cb *CircuitBreaker) AllowRequest(service string) bool {
 		// Check if the timeout has elapsed; if so, transition to half-open.
 		if time.Since(sc.lastFailureTime) > cb.config.Timeout {
 			sc.state = StateHalfOpen
+			sc.probing = true
 			return true
 		}
 		return false
 	case StateHalfOpen:
-		// Allow one probe request in half-open state.
+		// Only one probe at a time; everybody else waits for its result.
+		if sc.probing {
+			return false
+		}
+		sc.probing = true
 		return true
 	default:
 		return true
@@ -129,6 +137,7 @@ func (cb *CircuitBreaker) RecordSuccess(service string) {
 
 	sc.failures = 0
 	sc.state = StateClosed
+	sc.probing = false
 }
 
 // RecordFailure marks a failed response from a service. If the consecutive
@@ -139,11 +148,22 @@ func (cb *CircuitBreaker) RecordFailure(service string) {
 	defer sc.mu.Unlock()
 
 	sc.failures++
+	sc.probing = false
 	sc.lastFailureTime = time.Now()
 
 	if sc.failures >= cb.config.MaxFailures {
 		sc.state = StateOpen
 	}
+}
+
+// RecordAborted marks a request whose client went away. It says nothing about
+// the health of the service, but it frees the probe slot.
+func (cb *CircuitBreaker) RecordAborted(service string) {
+	sc := cb.getCircuit(service)
+	sc.mu.Lock()
+	defer sc.mu.Unlock()
+
+	sc.probing = false
 }
 
 // Middleware returns a Gin middleware that guards a named service with this
@@ -162,10 +182,12 @@ func (cb *CircuitBreaker) Middleware(service string) gin.HandlerFunc {
 		c.Next()
 
 		// Record result based on response status code.
-		status := c.Writer.Status()
-		if status >= http.StatusInternalServerError {
+		switch status := c.Writer.Status(); {
+		case status == proxy.StatusClientClosedRequest:
+			cb.RecordAborted(service)
+		case status >= http.StatusInternalServerError:
 			cb.RecordFailure(service)
-		} else {
+		default:
 			cb.RecordSuccess(service)
 		}
 	}

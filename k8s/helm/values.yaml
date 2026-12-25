@@ -4,6 +4,18 @@ global:
   namespace: ecommerce
   imagePullPolicy: IfNotPresent
 
+# The JWT secrets have to be set, for example with --set or a private values
+# file. Or create the secret yourself and name it in existingSecret; it needs the
+# keys listed under secretEnv below.
+secrets:
+  existingSecret: ""
+  jwtSecret: ""         # required, openssl rand -hex 32
+  jwtRefreshSecret: ""  # required, a different one
+  adminEmail: ""
+  adminPassword: ""
+  stripeSecretKey: ""
+  stripeWebhookSecret: ""
+
 # Application Services
 services:
   apiGateway:
@@ -13,7 +25,7 @@ services:
       repository: ecommerce/api-gateway
       tag: latest
     port: 8080
-    serviceType: LoadBalancer
+    serviceType: ClusterIP
     resources:
       requests:
         cpu: 100m
@@ -22,13 +34,16 @@ services:
         cpu: 500m
         memory: 512Mi
     env:
-      SERVER_PORT: "8080"
+      PORT: "8080"
       PRODUCT_SERVICE_URL: "http://product-service:8081"
       ORDER_SERVICE_URL: "http://order-service:8082"
       PAYMENT_SERVICE_URL: "http://payment-service:8083"
       USER_SERVICE_URL: "http://user-service:8084"
-      NOTIFICATION_SERVICE_URL: "http://notification-service:8085"
       REDIS_URL: "redis://redis:6379"
+      # The ingress controller, whose X-Forwarded-For is believed.
+      TRUSTED_PROXIES: "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
+    secretEnv:
+      JWT_SECRET: jwt-secret
     healthCheck:
       path: /health
       initialDelaySeconds: 10
@@ -55,11 +70,9 @@ services:
         cpu: 500m
         memory: 512Mi
     env:
-      SERVER_PORT: "8081"
+      PORT: "8081"
       GRPC_PORT: "9081"
       DATABASE_URL: "postgres://postgres:postgres@postgres:5432/products_db?sslmode=disable"
-      REDIS_URL: "redis://redis:6379"
-      ELASTICSEARCH_URL: "http://elasticsearch:9200"
     healthCheck:
       path: /health
       initialDelaySeconds: 15
@@ -86,10 +99,9 @@ services:
         cpu: 500m
         memory: 512Mi
     env:
-      SERVER_PORT: "8082"
+      PORT: "8082"
       GRPC_PORT: "9082"
       DATABASE_URL: "postgres://postgres:postgres@postgres:5432/orders_db?sslmode=disable"
-      REDIS_URL: "redis://redis:6379"
       RABBITMQ_URL: "amqp://guest:guest@rabbitmq:5672/"
       PRODUCT_SERVICE_GRPC: "product-service:9081"
       PAYMENT_SERVICE_GRPC: "payment-service:9083"
@@ -119,10 +131,16 @@ services:
         cpu: 500m
         memory: 512Mi
     env:
-      SERVER_PORT: "8083"
+      PORT: "8083"
       GRPC_PORT: "9083"
       DATABASE_URL: "postgres://postgres:postgres@postgres:5432/payments_db?sslmode=disable"
-      REDIS_URL: "redis://redis:6379"
+      RABBITMQ_URL: "amqp://guest:guest@rabbitmq:5672/"
+      # "true": every payment succeeds and no money moves. For real payments set
+      # it to "false" and fill in secrets.stripeSecretKey and stripeWebhookSecret.
+      PAYMENT_SIMULATION: "true"
+    secretEnv:
+      STRIPE_SECRET_KEY: stripe-secret-key
+      STRIPE_WEBHOOK_SECRET: stripe-webhook-secret
     healthCheck:
       path: /health
       initialDelaySeconds: 15
@@ -154,7 +172,11 @@ services:
       DATABASE_USER: "postgres"
       DATABASE_PASSWORD: "postgres"
       DATABASE_NAME: "users_db"
-      JWT_EXPIRATION: "3600"
+    secretEnv:
+      JWT_SECRET: jwt-secret
+      JWT_REFRESH_SECRET: jwt-refresh-secret
+      ADMIN_EMAIL: admin-email
+      ADMIN_PASSWORD: admin-password
     healthCheck:
       path: /health
       initialDelaySeconds: 20
@@ -184,7 +206,7 @@ services:
       RABBITMQ_URL: "amqp://guest:guest@rabbitmq:5672/"
       SMTP_HOST: "smtp.mailtrap.io"
       SMTP_PORT: "587"
-      FROM_EMAIL: "noreply@ecommerce.com"
+      FROM_EMAIL: "noreply@example.com"
     healthCheck:
       path: /health
       initialDelaySeconds: 20
@@ -194,7 +216,9 @@ services:
       maxReplicas: 4
       targetCPUUtilizationPercentage: 70
 
-# Infrastructure
+# Databases and broker, one instance each and with well-known passwords: fine to
+# try things out. For anything else disable them and point the env values above to
+# managed services.
 infrastructure:
   postgres:
     enabled: true
@@ -231,25 +255,11 @@ infrastructure:
         cpu: 500m
         memory: 512Mi
 
-  elasticsearch:
-    enabled: true
-    image: elasticsearch:8.12.0
-    storage: 10Gi
-    javaOpts: "-Xms512m -Xmx512m"
-    resources:
-      requests:
-        cpu: 200m
-        memory: 1Gi
-      limits:
-        cpu: "1"
-        memory: 2Gi
-
 # Ingress
 ingress:
   enabled: true
   className: nginx
   host: api.ecommerce.local
   annotations:
-    nginx.ingress.kubernetes.io/rewrite-target: /
     nginx.ingress.kubernetes.io/ssl-redirect: "false"
     nginx.ingress.kubernetes.io/proxy-body-size: "10m"

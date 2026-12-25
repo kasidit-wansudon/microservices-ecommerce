@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"fmt"
+	"sort"
 
 	"github.com/kasidit-wansudon/microservices-ecommerce/services/product-service/internal/model"
 	"github.com/kasidit-wansudon/microservices-ecommerce/services/product-service/internal/repository"
@@ -21,13 +22,13 @@ func NewProductService(repo repository.ProductRepository) *ProductService {
 // CreateProduct validates and creates a new product.
 func (s *ProductService) CreateProduct(ctx context.Context, req model.CreateProductRequest) (*model.Product, error) {
 	if req.Name == "" {
-		return nil, fmt.Errorf("product name is required")
+		return nil, fmt.Errorf("%w: product name is required", model.ErrInvalid)
 	}
 	if req.Price <= 0 {
-		return nil, fmt.Errorf("product price must be greater than zero")
+		return nil, fmt.Errorf("%w: product price must be greater than zero", model.ErrInvalid)
 	}
 	if req.SKU == "" {
-		return nil, fmt.Errorf("product SKU is required")
+		return nil, fmt.Errorf("%w: product SKU is required", model.ErrInvalid)
 	}
 
 	active := true
@@ -56,7 +57,7 @@ func (s *ProductService) CreateProduct(ctx context.Context, req model.CreateProd
 // GetProduct retrieves a product by ID.
 func (s *ProductService) GetProduct(ctx context.Context, id string) (*model.Product, error) {
 	if id == "" {
-		return nil, fmt.Errorf("product ID is required")
+		return nil, fmt.Errorf("%w: product ID is required", model.ErrInvalid)
 	}
 
 	product, err := s.repo.GetByID(ctx, id)
@@ -64,7 +65,7 @@ func (s *ProductService) GetProduct(ctx context.Context, id string) (*model.Prod
 		return nil, fmt.Errorf("failed to get product: %w", err)
 	}
 	if product == nil {
-		return nil, fmt.Errorf("product not found")
+		return nil, fmt.Errorf("product %w", model.ErrNotFound)
 	}
 	return product, nil
 }
@@ -72,7 +73,7 @@ func (s *ProductService) GetProduct(ctx context.Context, id string) (*model.Prod
 // UpdateProduct updates an existing product with the provided fields.
 func (s *ProductService) UpdateProduct(ctx context.Context, id string, req model.UpdateProductRequest) (*model.Product, error) {
 	if id == "" {
-		return nil, fmt.Errorf("product ID is required")
+		return nil, fmt.Errorf("%w: product ID is required", model.ErrInvalid)
 	}
 
 	product, err := s.repo.GetByID(ctx, id)
@@ -80,7 +81,7 @@ func (s *ProductService) UpdateProduct(ctx context.Context, id string, req model
 		return nil, fmt.Errorf("failed to get product: %w", err)
 	}
 	if product == nil {
-		return nil, fmt.Errorf("product not found")
+		return nil, fmt.Errorf("product %w", model.ErrNotFound)
 	}
 
 	// Apply partial updates
@@ -92,7 +93,7 @@ func (s *ProductService) UpdateProduct(ctx context.Context, id string, req model
 	}
 	if req.Price != nil {
 		if *req.Price <= 0 {
-			return nil, fmt.Errorf("product price must be greater than zero")
+			return nil, fmt.Errorf("%w: product price must be greater than zero", model.ErrInvalid)
 		}
 		product.Price = *req.Price
 	}
@@ -101,7 +102,7 @@ func (s *ProductService) UpdateProduct(ctx context.Context, id string, req model
 	}
 	if req.Stock != nil {
 		if *req.Stock < 0 {
-			return nil, fmt.Errorf("stock cannot be negative")
+			return nil, fmt.Errorf("%w: stock cannot be negative", model.ErrInvalid)
 		}
 		product.Stock = *req.Stock
 	}
@@ -118,7 +119,7 @@ func (s *ProductService) UpdateProduct(ctx context.Context, id string, req model
 		product.Active = *req.Active
 	}
 
-	if err := s.repo.Update(ctx, product); err != nil {
+	if err := s.repo.Update(ctx, product, req.Stock != nil); err != nil {
 		return nil, fmt.Errorf("failed to update product: %w", err)
 	}
 	return product, nil
@@ -127,7 +128,7 @@ func (s *ProductService) UpdateProduct(ctx context.Context, id string, req model
 // DeleteProduct removes a product by ID.
 func (s *ProductService) DeleteProduct(ctx context.Context, id string) error {
 	if id == "" {
-		return fmt.Errorf("product ID is required")
+		return fmt.Errorf("%w: product ID is required", model.ErrInvalid)
 	}
 	if err := s.repo.Delete(ctx, id); err != nil {
 		return fmt.Errorf("failed to delete product: %w", err)
@@ -159,7 +160,7 @@ func (s *ProductService) SearchProducts(ctx context.Context, query string, param
 // CheckInventory checks the available stock for a product.
 func (s *ProductService) CheckInventory(ctx context.Context, productID string) (int, error) {
 	if productID == "" {
-		return 0, fmt.Errorf("product ID is required")
+		return 0, fmt.Errorf("%w: product ID is required", model.ErrInvalid)
 	}
 	stock, err := s.repo.GetStock(ctx, productID)
 	if err != nil {
@@ -168,18 +169,41 @@ func (s *ProductService) CheckInventory(ctx context.Context, productID string) (
 	return stock, nil
 }
 
-// ReserveInventory decreases the stock of a product by the given quantity.
-// A negative quantity releases (adds back) the reservation.
-func (s *ProductService) ReserveInventory(ctx context.Context, productID string, quantity int) error {
-	if productID == "" {
-		return fmt.Errorf("product ID is required")
+// ReserveInventory takes all items of an order out of stock, or none of them.
+// Repeating the call for the same order has no further effect.
+func (s *ProductService) ReserveInventory(ctx context.Context, orderID string, items []model.InventoryItem) error {
+	if orderID == "" || len(items) == 0 {
+		return fmt.Errorf("%w: order ID and items are required", model.ErrInvalid)
 	}
-	if quantity <= 0 {
-		return fmt.Errorf("quantity must be greater than zero")
+
+	// Merge repeated products, so that each row is locked and checked once.
+	total := make(map[string]int, len(items))
+	for _, it := range items {
+		if it.ProductID == "" || it.Quantity <= 0 {
+			return fmt.Errorf("%w: every item needs a product ID and a positive quantity", model.ErrInvalid)
+		}
+		total[it.ProductID] += it.Quantity
 	}
-	// Subtract from stock
-	if err := s.repo.UpdateStock(ctx, productID, -quantity); err != nil {
+	merged := make([]model.InventoryItem, 0, len(total))
+	for id, q := range total {
+		merged = append(merged, model.InventoryItem{ProductID: id, Quantity: q})
+	}
+	// A fixed order keeps two concurrent orders from deadlocking.
+	sort.Slice(merged, func(i, j int) bool { return merged[i].ProductID < merged[j].ProductID })
+
+	if err := s.repo.Reserve(ctx, orderID, merged); err != nil {
 		return fmt.Errorf("failed to reserve inventory: %w", err)
+	}
+	return nil
+}
+
+// ReleaseInventory puts everything an order reserved back into stock.
+func (s *ProductService) ReleaseInventory(ctx context.Context, orderID string) error {
+	if orderID == "" {
+		return fmt.Errorf("%w: order ID is required", model.ErrInvalid)
+	}
+	if err := s.repo.Release(ctx, orderID); err != nil {
+		return fmt.Errorf("failed to release inventory: %w", err)
 	}
 	return nil
 }
@@ -187,7 +211,7 @@ func (s *ProductService) ReserveInventory(ctx context.Context, productID string,
 // CreateCategory creates a new product category.
 func (s *ProductService) CreateCategory(ctx context.Context, req model.CreateCategoryRequest) (*model.Category, error) {
 	if req.Name == "" {
-		return nil, fmt.Errorf("category name is required")
+		return nil, fmt.Errorf("%w: category name is required", model.ErrInvalid)
 	}
 
 	category := &model.Category{

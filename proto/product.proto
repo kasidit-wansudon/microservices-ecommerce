@@ -4,31 +4,26 @@ package ecommerce.product;
 
 option go_package = "github.com/kasidit-wansudon/microservices-ecommerce/proto/product";
 
+// ProductService is the internal API of the catalogue. Customers use the HTTP
+// API; the order service uses this one while it creates an order.
 service ProductService {
   rpc GetProduct(GetProductRequest) returns (ProductResponse);
-  rpc ListProducts(ListProductsRequest) returns (ListProductsResponse);
-  rpc CreateProduct(CreateProductRequest) returns (ProductResponse);
-  rpc UpdateProduct(UpdateProductRequest) returns (ProductResponse);
-  rpc DeleteProduct(DeleteProductRequest) returns (DeleteProductResponse);
-  rpc SearchProducts(SearchProductsRequest) returns (ListProductsResponse);
   rpc CheckInventory(CheckInventoryRequest) returns (CheckInventoryResponse);
+  // ReserveInventory takes all items out of stock, or none of them. Calling it
+  // again for the same order changes nothing.
   rpc ReserveInventory(ReserveInventoryRequest) returns (ReserveInventoryResponse);
+  // ReleaseInventory puts the items of an order back. It is safe to repeat and
+  // safe to call for an order that never reserved anything.
+  rpc ReleaseInventory(ReleaseInventoryRequest) returns (ReleaseInventoryResponse);
 }
 
 message Product {
   string id = 1;
   string name = 2;
-  string description = 3;
-  double price = 4;
-  string category_id = 5;
-  string category_name = 6;
-  int32 stock = 7;
-  string sku = 8;
-  repeated string images = 9;
-  map<string, string> attributes = 10;
-  bool active = 11;
-  string created_at = 12;
-  string updated_at = 13;
+  double price = 3;
+  int32 stock = 4;
+  string sku = 5;
+  bool active = 6;
 }
 
 message GetProductRequest {
@@ -37,62 +32,6 @@ message GetProductRequest {
 
 message ProductResponse {
   Product product = 1;
-}
-
-message ListProductsRequest {
-  int32 page = 1;
-  int32 page_size = 2;
-  string category_id = 3;
-  string sort_by = 4;
-  string sort_order = 5;
-}
-
-message ListProductsResponse {
-  repeated Product products = 1;
-  int32 total = 2;
-  int32 page = 3;
-  int32 page_size = 4;
-}
-
-message CreateProductRequest {
-  string name = 1;
-  string description = 2;
-  double price = 3;
-  string category_id = 4;
-  int32 stock = 5;
-  string sku = 6;
-  repeated string images = 7;
-  map<string, string> attributes = 8;
-}
-
-message UpdateProductRequest {
-  string id = 1;
-  string name = 2;
-  string description = 3;
-  double price = 4;
-  string category_id = 5;
-  int32 stock = 6;
-  string sku = 7;
-  repeated string images = 8;
-  map<string, string> attributes = 9;
-  bool active = 10;
-}
-
-message DeleteProductRequest {
-  string id = 1;
-}
-
-message DeleteProductResponse {
-  bool success = 1;
-}
-
-message SearchProductsRequest {
-  string query = 1;
-  string category_id = 2;
-  double min_price = 3;
-  double max_price = 4;
-  int32 page = 5;
-  int32 page_size = 6;
 }
 
 message CheckInventoryRequest {
@@ -105,17 +44,20 @@ message CheckInventoryResponse {
   int32 current_stock = 2;
 }
 
-message ReserveInventoryRequest {
-  string order_id = 1;
-  repeated InventoryItem items = 2;
-}
-
 message InventoryItem {
   string product_id = 1;
   int32 quantity = 2;
 }
 
-message ReserveInventoryResponse {
-  bool success = 1;
-  string reservation_id = 2;
+message ReserveInventoryRequest {
+  string order_id = 1;
+  repeated InventoryItem items = 2;
 }
+
+message ReserveInventoryResponse {}
+
+message ReleaseInventoryRequest {
+  string order_id = 1;
+}
+
+message ReleaseInventoryResponse {}

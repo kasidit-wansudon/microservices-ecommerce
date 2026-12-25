@@ -1,3 +1,5 @@
+import { escapeHtml } from './escape';
+
 export interface PaymentConfirmationData {
   paymentId: string;
   orderId: string;
@@ -10,7 +12,8 @@ export interface PaymentConfirmationData {
   transactionDate: string;
 }
 
-export function renderPaymentConfirmation(data: PaymentConfirmationData): string {
+export function renderPaymentConfirmation(unsafe: PaymentConfirmationData): string {
+  const data = escapeHtml(unsafe);
   const maskedPayment = data.last4
     ? `${data.paymentMethod} ending in ${data.last4}`
     : data.paymentMethod;
@@ -115,7 +118,8 @@ export interface PaymentFailureData {
   transactionDate: string;
 }
 
-export function renderPaymentFailure(data: PaymentFailureData): string {
+export function renderPaymentFailure(unsafe: PaymentFailureData): string {
+  const data = escapeHtml(unsafe);
   const maskedPayment = data.last4
     ? `${data.paymentMethod} ending in ${data.last4}`
     : data.paymentMethod;
