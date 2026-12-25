@@ -29,6 +29,10 @@ const (
 // ErrTryAgain asks for the same payment event to be delivered again later.
 var ErrTryAgain = errors.New("order is still being created")
 
+// errStockKept: a request that cancelled the order a moment ago may still be
+// running. If its refund is refused, the order goes on and needs its items.
+var errStockKept = errors.New("kept, the refund is not certain")
+
 // OrderService contains the business logic for order management.
 type OrderService struct {
 	repo          repository.OrderRepository
@@ -203,21 +207,26 @@ func (s *OrderService) CancelOrder(ctx context.Context, id string) error {
 	if order.PaymentID != "" {
 		refundErr = s.paymentClient.RefundPayment(ctx, order.PaymentID, "order cancelled")
 	}
-	if errors.Is(refundErr, model.ErrRejected) {
+	refused := errors.Is(refundErr, model.ErrRejected)
+	if refused && previous != model.OrderStatusCancelled {
 		// The money certainly stays where it is, so the order goes on. After any
 		// other error it may be on its way back, and nothing may be shipped.
-		if previous != model.OrderStatusCancelled {
-			if _, undoErr := s.repo.Transition(ctx, id, previous, "", model.OrderStatusCancelled); undoErr != nil {
-				log.Printf("order %s: cancelled but NOT refunded: %v", id, undoErr)
-			}
+		if _, undoErr := s.repo.Transition(ctx, id, previous, "", model.OrderStatusCancelled); undoErr != nil {
+			log.Printf("order %s: cancelled but NOT refunded: %v", id, undoErr)
 		}
 		return fmt.Errorf("refund order: %w", refundErr)
 	}
-	releaseErr := s.productClient.ReleaseInventory(ctx, id)
+	releaseErr := errStockKept
+	if refundErr == nil || previous != model.OrderStatusCancelled || time.Since(order.UpdatedAt) >= abandonedAfter {
+		releaseErr = s.productClient.ReleaseInventory(ctx, id)
+	}
 
 	if previous != model.OrderStatusCancelled {
 		order.Status = model.OrderStatusCancelled
 		s.publish(ctx, "order.cancelled", order, previous, "cancelled on request")
+	}
+	if refused {
+		return fmt.Errorf("refund order: %w", refundErr)
 	}
 	if refundErr != nil || releaseErr != nil {
 		return fmt.Errorf("%w: refund: %v, stock: %v", model.ErrUnfinished, refundErr, releaseErr)
@@ -248,6 +257,18 @@ func (s *OrderService) HandlePayment(ctx context.Context, orderID, paymentID str
 		return ErrTryAgain
 
 	case previous == model.OrderStatusPending, previous == model.OrderStatusPaymentProcessing:
+		givenBack := false
+		if succeeded && previous == model.OrderStatusPending {
+			// Either the process died after charging, or the saga undid everything and
+			// could not store that. Asking for the same payment again charges nothing
+			// and tells whether the money is still here.
+			_, err := s.paymentClient.ProcessPayment(ctx, order, "")
+			if givenBack = errors.Is(err, model.ErrRejected); givenBack {
+				succeeded, reason = false, "the order could not be completed"
+			} else if err != nil {
+				return err
+			}
+		}
 		order.PaymentID = paymentID
 		order.Status = model.OrderStatusConfirmed
 		if !succeeded {
@@ -268,15 +289,27 @@ func (s *OrderService) HandlePayment(ctx context.Context, orderID, paymentID str
 			reason = "the payment failed"
 		}
 		s.publish(ctx, "order.cancelled", order, previous, reason)
+		if givenBack {
+			return s.giveBack(ctx, orderID, paymentID, reason) // what is left, if anything
+		}
 		return s.productClient.ReleaseInventory(ctx, orderID)
 
 	case previous == model.OrderStatusCancelled && succeeded:
 		// Paid in the moment the order was cancelled, or after we gave up.
-		return s.paymentClient.RefundPayment(ctx, paymentID, "order was already cancelled")
+		return s.giveBack(ctx, orderID, paymentID, "order was already cancelled")
 
 	case previous == model.OrderStatusCancelled:
 		// The first delivery of this event may have failed to return the stock.
 		return s.productClient.ReleaseInventory(ctx, orderID)
 	}
 	return nil
+}
+
+// giveBack returns the money and then the items of a cancelled order. Both are
+// safe to repeat.
+func (s *OrderService) giveBack(ctx context.Context, orderID, paymentID, reason string) error {
+	if err := s.paymentClient.RefundPayment(ctx, paymentID, reason); err != nil {
+		return err
+	}
+	return s.productClient.ReleaseInventory(ctx, orderID)
 }

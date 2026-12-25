@@ -41,6 +41,9 @@ Cancelling is possible until the order ships. It claims the order first, then re
 
 - If the refund is refused, the order goes back to its previous status.
 - If nobody knows whether the refund went through, or the stock could not be returned, the order stays cancelled and the answer is an error. Cancelling again finishes the rest. The same helps after the order service was killed half way.
+- If the refund is still uncertain when somebody cancels again, the items stay reserved for the first minute: the first request may be running, and if its refund is refused, the order goes on and needs them.
+
+If the payment event finds an order that is still `pending` after a minute, the order service asks for the payment once more. If the money is there, the order is confirmed; if the saga had already given it back, the order is cancelled.
 
 ## Identity
 

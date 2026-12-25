@@ -20,6 +20,7 @@ type memoryRepo struct {
 	mu        sync.Mutex
 	orders    map[string]model.Order
 	updateErr error // for the first Update only
+	down      bool  // every Update fails
 }
 
 func (r *memoryRepo) Create(_ context.Context, o *model.Order) error {
@@ -42,6 +43,9 @@ func (r *memoryRepo) GetByID(_ context.Context, id string) (*model.Order, error)
 func (r *memoryRepo) Update(ctx context.Context, o *model.Order) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.down {
+		return errors.New("connection lost")
+	}
 	if err := r.updateErr; err != nil {
 		r.updateErr = nil
 		return err
@@ -77,6 +81,7 @@ type shop struct {
 	payErr    error
 	async     bool
 	refundErr error
+	onRefund  func() // runs once, while the first RefundPayment is under way
 	// for the next ReleaseInventory only
 	releaseErr error
 	paid       map[string]float64
@@ -121,6 +126,9 @@ func (s *shop) ProcessPayment(_ context.Context, o *model.Order, _ string) (*sag
 	if s.payErr != nil {
 		return nil, s.payErr
 	}
+	if slices.Contains(s.refunds, "pay-"+o.ID) {
+		return nil, fmt.Errorf("%w: payment refunded", model.ErrRejected)
+	}
 	s.paid[o.ID] = o.TotalAmount
 	return &saga.PaymentResult{PaymentID: "pay-" + o.ID, Completed: !s.async, ClientSecret: "secret"}, nil
 }
@@ -129,8 +137,13 @@ func (s *shop) RefundPayment(ctx context.Context, paymentID, _ string) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	if s.refundErr != nil {
-		return s.refundErr
+	refundErr := s.refundErr
+	if during := s.onRefund; during != nil {
+		s.onRefund = nil
+		during()
+	}
+	if refundErr != nil {
+		return refundErr
 	}
 	s.refunds = append(s.refunds, paymentID)
 	return nil
@@ -307,6 +320,33 @@ func TestPaymentFinishedLater(t *testing.T) {
 		}
 		wantStatus(t, repo, "o1", model.OrderStatusConfirmed)
 	})
+
+	t.Run("the saga undid everything but could not store that", func(t *testing.T) {
+		s, repo, sh := setup()
+		repo.down = true
+		o, err := s.CreateOrder(ctx, lamps(4))
+		if err == nil {
+			t.Fatal("expected an error")
+		}
+		repo.down = false
+		stored := repo.orders[o.ID]
+		stored.CreatedAt = time.Now().Add(-time.Hour)
+		repo.orders[o.ID] = stored
+		wantStatus(t, repo, o.ID, model.OrderStatusPending)
+
+		sh.releaseErr = errors.New("product service is down")
+		if err := s.HandlePayment(ctx, o.ID, "pay-"+o.ID, true, ""); err == nil {
+			t.Error("the event has to be delivered again")
+		}
+		if err := s.HandlePayment(ctx, o.ID, "pay-"+o.ID, true, ""); err != nil {
+			t.Fatal(err)
+		}
+		// The money and the items are back, so nothing may be shipped.
+		wantStatus(t, repo, o.ID, model.OrderStatusCancelled)
+		if sh.stock != 10 || !reflect.DeepEqual(sh.events, []string{"order.cancelled"}) {
+			t.Errorf("stock %d, events %v", sh.stock, sh.events)
+		}
+	})
 }
 
 func TestCancelOrder(t *testing.T) {
@@ -354,6 +394,45 @@ func TestCancelOrder(t *testing.T) {
 		}
 		if sh.stock != 10 || len(sh.refunds) != 1 || !reflect.DeepEqual(sh.events, cancelledOnce) {
 			t.Errorf("stock %d, refunds %v, events %v", sh.stock, sh.refunds, sh.events)
+		}
+	})
+
+	t.Run("cancelled twice at once, refund refused", func(t *testing.T) {
+		s, repo, sh := setup()
+		o := create(t, s, 4)
+		touch := func(at time.Time) {
+			stored := repo.orders[o.ID]
+			stored.UpdatedAt = at
+			repo.orders[o.ID] = stored
+		}
+		sh.refundErr = model.ErrRejected
+		sh.onRefund = func() {
+			touch(time.Now())
+			sh.refundErr = errors.New("the same refund is under way")
+			if err := s.CancelOrder(ctx, o.ID); !errors.Is(err, model.ErrUnfinished) {
+				t.Errorf("want ErrUnfinished, got %v", err)
+			}
+		}
+		if err := s.CancelOrder(ctx, o.ID); !errors.Is(err, model.ErrRejected) {
+			t.Fatalf("want ErrRejected, got %v", err)
+		}
+		wantStatus(t, repo, o.ID, model.OrderStatusConfirmed)
+		if sh.stock != 6 {
+			t.Errorf("the items of a paid order went back on sale: stock %d", sh.stock)
+		}
+
+		// Cancelled long ago: nobody will take that back, so the items are free.
+		stored := repo.orders[o.ID]
+		stored.Status = model.OrderStatusCancelled
+		repo.orders[o.ID] = stored
+		touch(time.Now().Add(-time.Hour))
+		sh.refundErr = model.ErrRejected
+		if err := s.CancelOrder(ctx, o.ID); !errors.Is(err, model.ErrRejected) {
+			t.Errorf("want ErrRejected, got %v", err)
+		}
+		wantStatus(t, repo, o.ID, model.OrderStatusCancelled)
+		if sh.stock != 10 {
+			t.Errorf("stock %d", sh.stock)
 		}
 	})
 
