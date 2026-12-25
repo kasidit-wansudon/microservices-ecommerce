@@ -48,6 +48,8 @@ func TestWhoMayDoWhat(t *testing.T) {
 		{"customer sets status", "PUT", "/api/v1/orders/o1/status", "ana", "user", `{"status":"shipping"}`, 403, ""},
 		{"negative quantity", "POST", "/api/v1/orders", "ana", "user",
 			`{"items":[{"product_id":"p","quantity":-1}],"shipping_address":{"street":"s","city":"c","zip_code":"z","country":"TH"}}`, 400, "Quantity"},
+		{"endless street", "POST", "/api/v1/orders", "ana", "user",
+			`{"items":[{"product_id":"p","quantity":1}],"shipping_address":{"street":"` + strings.Repeat("s", 10000) + `","city":"c","zip_code":"z","country":"TH"}}`, 400, "Street"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))

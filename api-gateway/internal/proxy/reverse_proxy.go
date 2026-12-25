@@ -56,8 +56,14 @@ func NewReverseProxy(targetURL string) (*ReverseProxy, error) {
 			w.WriteHeader(StatusClientClosedRequest)
 			return
 		}
-		log.Printf("proxy error: %v", err)
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			w.WriteHeader(http.StatusRequestEntityTooLarge)
+			_, _ = w.Write([]byte(`{"error":"request body too large"}`))
+			return
+		}
+		log.Printf("proxy error: %v", err)
 		w.WriteHeader(http.StatusBadGateway)
 		_, _ = w.Write([]byte(`{"error":"service unavailable"}`))
 	}

@@ -36,6 +36,7 @@ func NewRouter(cfg *config.Config, rdb *redis.Client) (*gin.Engine, error) {
 		router.Use(middleware.RateLimiterMiddleware(rdb, middleware.DefaultRateLimiterConfig()))
 	}
 	router.Use(middleware.AuthMiddleware(cfg.JWTSecret))
+	router.Use(middleware.BodyLimitMiddleware(middleware.MaxBodyBytes))
 
 	router.GET("/health", func(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"status": "healthy", "service": "api-gateway"})

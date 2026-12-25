@@ -34,11 +34,11 @@ const (
 
 // ShippingAddress represents a delivery address for an order.
 type ShippingAddress struct {
-	Street  string `json:"street" binding:"required"`
-	City    string `json:"city" binding:"required"`
-	State   string `json:"state"`
-	ZipCode string `json:"zip_code" binding:"required"`
-	Country string `json:"country" binding:"required"`
+	Street  string `json:"street" binding:"required,max=200"`
+	City    string `json:"city" binding:"required,max=200"`
+	State   string `json:"state" binding:"max=200"`
+	ZipCode string `json:"zip_code" binding:"required,max=200"`
+	Country string `json:"country" binding:"required,max=200"`
 }
 
 // OrderItem represents a single line item in an order. Name and price are
@@ -80,7 +80,7 @@ type CreateOrderRequest struct {
 	CustomerName    string            `json:"customer_name" binding:"max=200"`
 	// Optional. With it the payment is confirmed at once; without it the answer
 	// contains payment_client_secret and the order waits for the payment.
-	PaymentMethodID string `json:"payment_method_id"`
+	PaymentMethodID string `json:"payment_method_id" binding:"max=255"`
 
 	UserID        string `json:"-"`
 	CustomerEmail string `json:"-"`

@@ -27,6 +27,10 @@ func startGateway(t *testing.T, rdb *redis.Client) (string, *http.Client) {
 	t.Helper()
 	backend := gin.New()
 	echo := func(c *gin.Context) {
+		if _, err := io.Copy(io.Discard, c.Request.Body); err != nil {
+			c.Status(http.StatusBadRequest)
+			return
+		}
 		c.Header("Access-Control-Allow-Origin", "*")
 		c.JSON(http.StatusOK, gin.H{
 			"path": c.Request.URL.Path,
@@ -171,5 +175,32 @@ func TestRateLimitCountsEveryRequest(t *testing.T) {
 	}
 	if limited != 5 {
 		t.Errorf("limit is 100: 5 of 105 requests should be refused, got %d", limited)
+	}
+}
+
+func TestLargeBodiesAreRefused(t *testing.T) {
+	base, client := startGateway(t, nil)
+	post := func(size int, announced bool) int {
+		t.Helper()
+		var body io.Reader = strings.NewReader(strings.Repeat("x", size))
+		if !announced {
+			body = io.MultiReader(body) // hides the length: sent in chunks
+		}
+		resp, err := client.Post(base+"/api/v1/auth/login", "application/json", body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		return resp.StatusCode
+	}
+	for _, announced := range []bool{true, false} {
+		if got := post(1<<20, announced); got != http.StatusOK {
+			t.Errorf("1 MB, size announced %v: got %d", announced, got)
+		}
+		for i := 0; i < 6; i++ { // more often than the circuit breaker tolerates failures
+			if got := post(2<<20, announced); got != http.StatusRequestEntityTooLarge {
+				t.Errorf("2 MB, size announced %v: got %d", announced, got)
+			}
+		}
 	}
 }
