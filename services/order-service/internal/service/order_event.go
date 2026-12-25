@@ -70,7 +70,7 @@ func newOrderEvent(o *model.Order, previousStatus, reason string, at time.Time) 
 // publish announces a change. The change itself is already stored, so a broker
 // that is down costs an e-mail and not the order.
 func (s *OrderService) publish(ctx context.Context, routingKey string, o *model.Order, previousStatus, reason string) {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 	defer cancel()
 	if err := s.publisher.Publish(ctx, routingKey, newOrderEvent(o, previousStatus, reason, time.Now())); err != nil {
 		log.Printf("order %s: event %s was not sent: %v", o.ID, routingKey, err)
