@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"fmt"
+	"math"
 	"sort"
 
 	"github.com/kasidit-wansudon/microservices-ecommerce/services/product-service/internal/model"
@@ -24,8 +25,9 @@ func (s *ProductService) CreateProduct(ctx context.Context, req model.CreateProd
 	if req.Name == "" {
 		return nil, fmt.Errorf("%w: product name is required", model.ErrInvalid)
 	}
-	if req.Price <= 0 {
-		return nil, fmt.Errorf("%w: product price must be greater than zero", model.ErrInvalid)
+	price, err := cents(req.Price)
+	if err != nil {
+		return nil, err
 	}
 	if req.SKU == "" {
 		return nil, fmt.Errorf("%w: product SKU is required", model.ErrInvalid)
@@ -39,7 +41,7 @@ func (s *ProductService) CreateProduct(ctx context.Context, req model.CreateProd
 	product := &model.Product{
 		Name:        req.Name,
 		Description: req.Description,
-		Price:       req.Price,
+		Price:       price,
 		CategoryID:  req.CategoryID,
 		Stock:       req.Stock,
 		SKU:         req.SKU,
@@ -76,53 +78,38 @@ func (s *ProductService) UpdateProduct(ctx context.Context, id string, req model
 		return nil, fmt.Errorf("%w: product ID is required", model.ErrInvalid)
 	}
 
-	product, err := s.repo.GetByID(ctx, id)
-	if err != nil {
-		return nil, fmt.Errorf("failed to get product: %w", err)
+	if req.Name != nil && *req.Name == "" {
+		return nil, fmt.Errorf("%w: product name is required", model.ErrInvalid)
 	}
-	if product == nil {
-		return nil, fmt.Errorf("product %w", model.ErrNotFound)
-	}
-
-	// Apply partial updates
-	if req.Name != nil {
-		product.Name = *req.Name
-	}
-	if req.Description != nil {
-		product.Description = *req.Description
+	if req.SKU != nil && *req.SKU == "" {
+		return nil, fmt.Errorf("%w: product SKU is required", model.ErrInvalid)
 	}
 	if req.Price != nil {
-		if *req.Price <= 0 {
-			return nil, fmt.Errorf("%w: product price must be greater than zero", model.ErrInvalid)
+		price, err := cents(*req.Price)
+		if err != nil {
+			return nil, err
 		}
-		product.Price = *req.Price
+		req.Price = &price
 	}
-	if req.CategoryID != nil {
-		product.CategoryID = *req.CategoryID
-	}
-	if req.Stock != nil {
-		if *req.Stock < 0 {
-			return nil, fmt.Errorf("%w: stock cannot be negative", model.ErrInvalid)
-		}
-		product.Stock = *req.Stock
-	}
-	if req.SKU != nil {
-		product.SKU = *req.SKU
-	}
-	if req.Images != nil {
-		product.Images = model.StringSlice(req.Images)
-	}
-	if req.Attributes != nil {
-		product.Attributes = model.JSONMap(req.Attributes)
-	}
-	if req.Active != nil {
-		product.Active = *req.Active
+	if req.Stock != nil && *req.Stock < 0 {
+		return nil, fmt.Errorf("%w: stock cannot be negative", model.ErrInvalid)
 	}
 
-	if err := s.repo.Update(ctx, product, req.Stock != nil); err != nil {
+	product, err := s.repo.Update(ctx, id, req)
+	if err != nil {
 		return nil, fmt.Errorf("failed to update product: %w", err)
 	}
 	return product, nil
+}
+
+// cents rounds a price the way it is stored. What becomes zero by that would be
+// given away.
+func cents(price float64) (float64, error) {
+	price = math.Round(price*100) / 100
+	if price < 0.01 {
+		return 0, fmt.Errorf("%w: product price must be at least 0.01", model.ErrInvalid)
+	}
+	return price, nil
 }
 
 // DeleteProduct removes a product by ID.

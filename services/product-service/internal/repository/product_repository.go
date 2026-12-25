@@ -18,9 +18,9 @@ import (
 type ProductRepository interface {
 	Create(ctx context.Context, product *model.Product) error
 	GetByID(ctx context.Context, id string) (*model.Product, error)
-	// Update writes the product. The stock is written only if setStock is true,
-	// so that editing a name cannot undo a reservation made at the same time.
-	Update(ctx context.Context, product *model.Product, setStock bool) error
+	// Update writes only the fields that are set and returns the product. So
+	// nobody undoes a reservation or somebody else's edit made at the same time.
+	Update(ctx context.Context, id string, changes model.UpdateProductRequest) (*model.Product, error)
 	Delete(ctx context.Context, id string) error
 	List(ctx context.Context, params model.ListParams) (*model.ListResult, error)
 	Search(ctx context.Context, query string, params model.ListParams) (*model.ListResult, error)
@@ -130,25 +130,9 @@ func (r *PostgresProductRepository) Create(ctx context.Context, product *model.P
 
 // GetByID retrieves a product by its ID.
 func (r *PostgresProductRepository) GetByID(ctx context.Context, id string) (*model.Product, error) {
-	query := `
+	product, err := scanProduct(r.db.QueryRowContext(ctx, `
 		SELECT id, name, description, price, COALESCE(category_id, ''), stock, sku, images, attributes, active, created_at, updated_at
-		FROM products WHERE id = $1`
-
-	product := &model.Product{}
-	err := r.db.QueryRowContext(ctx, query, id).Scan(
-		&product.ID,
-		&product.Name,
-		&product.Description,
-		&product.Price,
-		&product.CategoryID,
-		&product.Stock,
-		&product.SKU,
-		&product.Images,
-		&product.Attributes,
-		&product.Active,
-		&product.CreatedAt,
-		&product.UpdatedAt,
-	)
+		FROM products WHERE id = $1`, id))
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
@@ -159,38 +143,38 @@ func (r *PostgresProductRepository) GetByID(ctx context.Context, id string) (*mo
 }
 
 // Update modifies an existing product.
-func (r *PostgresProductRepository) Update(ctx context.Context, product *model.Product, setStock bool) error {
-	product.UpdatedAt = time.Now().UTC()
-
-	query := `
-		UPDATE products
-		SET name = $2, description = $3, price = $4, category_id = $5,
-		    stock = CASE WHEN $12 THEN $6 ELSE stock END,
-		    sku = $7, images = $8, attributes = $9, active = $10, updated_at = $11
+func (r *PostgresProductRepository) Update(ctx context.Context, id string, changes model.UpdateProductRequest) (*model.Product, error) {
+	// nil keeps the column; an empty category clears it.
+	var images, attributes any
+	if changes.Images != nil {
+		images = model.StringSlice(changes.Images)
+	}
+	if changes.Attributes != nil {
+		attributes = model.JSONMap(changes.Attributes)
+	}
+	product, err := scanProduct(r.db.QueryRowContext(ctx, `
+		UPDATE products SET
+			name = COALESCE($2, name),
+			description = COALESCE($3, description),
+			price = COALESCE($4, price),
+			category_id = NULLIF(COALESCE($5, category_id), ''),
+			stock = COALESCE($6, stock),
+			sku = COALESCE($7, sku),
+			images = COALESCE($8, images),
+			attributes = COALESCE($9, attributes),
+			active = COALESCE($10, active),
+			updated_at = NOW()
 		WHERE id = $1
-		RETURNING stock`
-
-	err := r.db.QueryRowContext(ctx, query,
-		product.ID,
-		product.Name,
-		product.Description,
-		product.Price,
-		nullableString(product.CategoryID),
-		product.Stock,
-		product.SKU,
-		product.Images,
-		product.Attributes,
-		product.Active,
-		product.UpdatedAt,
-		setStock,
-	).Scan(&product.Stock)
+		RETURNING id, name, description, price, COALESCE(category_id, ''), stock, sku, images, attributes, active, created_at, updated_at`,
+		id, changes.Name, changes.Description, changes.Price, changes.CategoryID, changes.Stock, changes.SKU,
+		images, attributes, changes.Active))
 	if errors.Is(err, sql.ErrNoRows) {
-		return fmt.Errorf("product %w", model.ErrNotFound)
+		return nil, fmt.Errorf("product %w", model.ErrNotFound)
 	}
 	if err != nil {
-		return fmt.Errorf("failed to update product: %w", translate(err))
+		return nil, fmt.Errorf("failed to update product: %w", translate(err))
 	}
-	return nil
+	return product, nil
 }
 
 // Delete removes a product by ID.
@@ -482,18 +466,23 @@ func buildOrderClause(sort, order string) string {
 	return fmt.Sprintf("ORDER BY %s %s, id", sortCol, orderDir)
 }
 
+func scanProduct(row interface{ Scan(dest ...any) error }) (*model.Product, error) {
+	p := &model.Product{}
+	return p, row.Scan(
+		&p.ID, &p.Name, &p.Description, &p.Price,
+		&p.CategoryID, &p.Stock, &p.SKU, &p.Images,
+		&p.Attributes, &p.Active, &p.CreatedAt, &p.UpdatedAt,
+	)
+}
+
 func scanProducts(rows *sql.Rows) ([]model.Product, error) {
 	products := []model.Product{}
 	for rows.Next() {
-		var p model.Product
-		if err := rows.Scan(
-			&p.ID, &p.Name, &p.Description, &p.Price,
-			&p.CategoryID, &p.Stock, &p.SKU, &p.Images,
-			&p.Attributes, &p.Active, &p.CreatedAt, &p.UpdatedAt,
-		); err != nil {
+		p, err := scanProduct(rows)
+		if err != nil {
 			return nil, fmt.Errorf("failed to scan product: %w", err)
 		}
-		products = append(products, p)
+		products = append(products, *p)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("error iterating products: %w", translate(err))

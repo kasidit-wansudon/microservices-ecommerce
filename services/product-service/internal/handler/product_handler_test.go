@@ -20,6 +20,10 @@ type stubRepo struct {
 
 func (stubRepo) Create(context.Context, *model.Product) error { return nil }
 
+func (stubRepo) Update(_ context.Context, _ string, changes model.UpdateProductRequest) (*model.Product, error) {
+	return &model.Product{Price: *changes.Price}, nil
+}
+
 func (stubRepo) GetByID(context.Context, string) (*model.Product, error) { return nil, nil }
 
 func TestProductRoutes(t *testing.T) {
@@ -32,6 +36,11 @@ func TestProductRoutes(t *testing.T) {
 		name, method, path, role, body string
 		want                           int
 	}{
+		{"price that rounds to nothing", "POST", "/api/v1/products", "admin", `{"name":"Lamp","price":0.004,"sku":"L-1"}`, 400},
+		{"same when editing", "PUT", "/api/v1/products/1", "admin", `{"price":0.004}`, 400},
+		{"lowest price", "PUT", "/api/v1/products/1", "admin", `{"price":0.01}`, 200},
+		{"name cannot be removed", "PUT", "/api/v1/products/1", "admin", `{"name":""}`, 400},
+		{"SKU cannot be removed", "PUT", "/api/v1/products/1", "admin", `{"sku":""}`, 400},
 		{"admin creates", "POST", "/api/v1/products", "admin", valid, 201},
 		{"customer may not create", "POST", "/api/v1/products", "user", valid, 403},
 		{"anonymous may not delete", "DELETE", "/api/v1/products/1", "", "", 403},
@@ -49,5 +58,20 @@ func TestProductRoutes(t *testing.T) {
 				t.Errorf("got %d want %d: %s", rec.Code, tc.want, rec.Body)
 			}
 		})
+	}
+}
+
+func TestPriceIsAnsweredAsItIsStored(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	router := gin.New()
+	NewProductHandler(service.NewProductService(stubRepo{})).RegisterRoutes(router)
+	for method, path := range map[string]string{"POST": "/api/v1/products", "PUT": "/api/v1/products/1"} {
+		req := httptest.NewRequest(method, path, strings.NewReader(`{"name":"Lamp","price":12.347,"sku":"L-1"}`))
+		req.Header.Set("X-User-Role", "admin")
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		if !strings.Contains(rec.Body.String(), `"price":12.35,`) {
+			t.Errorf("%s: got %d %s", method, rec.Code, rec.Body)
+		}
 	}
 }

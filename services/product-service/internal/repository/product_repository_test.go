@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -115,25 +116,74 @@ func TestConcurrentOrdersNeverOversell(t *testing.T) {
 	}
 }
 
-func TestEditingAProductKeepsReservations(t *testing.T) {
-	repo, ctx := newTestRepo(t), context.Background()
-	p := addProduct(t, repo, "old name", 10)
+func ptr[T any](v T) *T { return &v }
 
-	edited, _ := repo.GetByID(ctx, p.ID)
+func TestEditingAProductKeepsTheOtherFields(t *testing.T) {
+	repo, ctx := newTestRepo(t), context.Background()
+	category := &model.Category{Name: "Lights"}
+	if err := repo.CreateCategory(ctx, category); err != nil {
+		t.Fatal(err)
+	}
+	p := &model.Product{
+		Name: "old name", Description: "d", Price: 10, Stock: 10, SKU: uuid.NewString(), Active: true,
+		CategoryID: category.ID, Images: model.StringSlice{"a.png"}, Attributes: model.JSONMap{"color": "red"},
+	}
+	if err := repo.Create(ctx, p); err != nil {
+		t.Fatal(err)
+	}
 	if err := repo.Reserve(ctx, uuid.NewString(), []model.InventoryItem{{ProductID: p.ID, Quantity: 4}}); err != nil {
 		t.Fatal(err)
 	}
-	edited.Name = "new name"
-	if err := repo.Update(ctx, edited, false); err != nil {
+
+	got, err := repo.Update(ctx, p.ID, model.UpdateProductRequest{Name: ptr("new name")})
+	if err != nil {
 		t.Fatal(err)
 	}
-	if got := stockOf(t, repo, p.ID); got != 6 || edited.Stock != 6 {
-		t.Errorf("stock after edit: db=%d returned=%d, want 6", got, edited.Stock)
+	if got.Name != "new name" || got.Description != "d" || got.Price != 10 || got.Stock != 6 || got.SKU != p.SKU ||
+		got.CategoryID != category.ID || len(got.Images) != 1 || got.Attributes["color"] != "red" || !got.Active {
+		t.Errorf("only the name should have changed, and 4 of 10 are reserved: %+v", got)
 	}
 
-	edited.Stock = 50
-	if err := repo.Update(ctx, edited, true); err != nil || stockOf(t, repo, p.ID) != 50 {
-		t.Errorf("restocking failed: %v", err)
+	got, err = repo.Update(ctx, p.ID, model.UpdateProductRequest{
+		Description: ptr(""), Price: ptr(12.5), Stock: ptr(0), CategoryID: ptr(""), Images: []string{},
+		Attributes: map[string]any{}, Active: ptr(false),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Name != "new name" || got.Description != "" || got.Price != 12.5 || got.Stock != 0 || got.CategoryID != "" ||
+		len(got.Images) != 0 || len(got.Attributes) != 0 || got.Active {
+		t.Errorf("empty values must be stored too: %+v", got)
+	}
+
+	if _, err := repo.Update(ctx, uuid.NewString(), model.UpdateProductRequest{Name: ptr("x")}); !errors.Is(err, model.ErrNotFound) {
+		t.Errorf("unknown product: want ErrNotFound, got %v", err)
+	}
+}
+
+func TestTwoEditsAtOnceAreBothKept(t *testing.T) {
+	repo, ctx := newTestRepo(t), context.Background()
+	p := addProduct(t, repo, "lamp", 1)
+	for round := 1; round <= 20; round++ {
+		price, description := float64(round), strconv.Itoa(round)
+		var wg sync.WaitGroup
+		for _, changes := range []model.UpdateProductRequest{{Price: &price}, {Description: &description}} {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if _, err := repo.Update(ctx, p.ID, changes); err != nil {
+					t.Error(err)
+				}
+			}()
+		}
+		wg.Wait()
+		got, err := repo.GetByID(ctx, p.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Price != price || got.Description != description {
+			t.Fatalf("round %d: stored price %v and description %q", round, got.Price, got.Description)
+		}
 	}
 }
 
@@ -143,8 +193,7 @@ func TestSearchAndConstraints(t *testing.T) {
 	hit := addProduct(t, repo, marker+" 100% cotton", 1)
 	addProduct(t, repo, marker+" 1000 pieces", 1)
 	hidden := addProduct(t, repo, marker+" 100% hidden", 1)
-	hidden.Active = false
-	if err := repo.Update(ctx, hidden, false); err != nil {
+	if _, err := repo.Update(ctx, hidden.ID, model.UpdateProductRequest{Active: ptr(false)}); err != nil {
 		t.Fatal(err)
 	}
 
