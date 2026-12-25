@@ -148,14 +148,23 @@ func (s *PaymentService) RefundPayment(ctx context.Context, paymentID string, re
 
 		switch payment.Status {
 		case model.PaymentStatusPending, model.PaymentStatusProcessing:
+			outcome := model.PaymentStatusCancelled
 			if payment.StripePaymentIntentID != "" {
 				if err := s.gateway.Cancel(ctx, payment.StripePaymentIntentID); err != nil {
-					return nil, err
+					// Perhaps it is cancelled already, or was paid a moment ago.
+					intent, getErr := s.gateway.Get(ctx, payment.StripePaymentIntentID)
+					if getErr != nil || intent.Status == model.PaymentStatusProcessing {
+						return nil, err
+					}
+					outcome = intent.Status
 				}
 			}
-			if _, err := s.repo.Transition(ctx, paymentID, model.PaymentStatusCancelled, "",
+			if _, err := s.repo.Transition(ctx, paymentID, outcome, "",
 				model.PaymentStatusPending, model.PaymentStatusProcessing); err != nil {
 				return nil, err
+			}
+			if outcome == model.PaymentStatusSucceeded {
+				continue // give it back
 			}
 			refund.Amount, refund.Status = 0, model.PaymentStatusCancelled
 			return refund, nil

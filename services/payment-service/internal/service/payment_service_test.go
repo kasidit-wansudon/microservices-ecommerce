@@ -30,6 +30,7 @@ type fakeGateway struct {
 	err       error
 	charged   map[string]bool
 	cancelled int
+	cancelErr error
 	refunded  int64
 	refundErr error
 	refundIDs []string
@@ -52,7 +53,7 @@ func (g *fakeGateway) Get(_ context.Context, id string) (*gateway.Intent, error)
 	return &gateway.Intent{ID: id, ClientSecret: "again", Status: g.status}, nil
 }
 
-func (g *fakeGateway) Cancel(context.Context, string) error { g.cancelled++; return nil }
+func (g *fakeGateway) Cancel(context.Context, string) error { g.cancelled++; return g.cancelErr }
 
 func (g *fakeGateway) Refund(ctx context.Context, _ string, r *model.Refund) (string, error) {
 	if g.hang {
@@ -279,6 +280,28 @@ func TestRefundOfAnOpenPaymentCancelsIt(t *testing.T) {
 	}
 	if gw.cancelled != 1 || gw.refunded != 0 || statusOf(t, s, id) != model.PaymentStatusCancelled {
 		t.Errorf("cancelled %d, refunded %d, status %s", gw.cancelled, gw.refunded, statusOf(t, s, id))
+	}
+}
+
+// Stripe refuses to cancel what is cancelled already or was paid meanwhile.
+func TestCancellingAnOpenPaymentTooLate(t *testing.T) {
+	for actual, want := range map[string]struct {
+		status   string
+		refunded int64
+		fails    bool
+	}{
+		model.PaymentStatusCancelled:  {model.PaymentStatusCancelled, 0, false},
+		model.PaymentStatusSucceeded:  {model.PaymentStatusRefunded, 1000, false},
+		model.PaymentStatusProcessing: {model.PaymentStatusProcessing, 0, true},
+	} {
+		s, gw, _ := setup(t)
+		gw.status = model.PaymentStatusProcessing
+		id := pay(t, s, request()).PaymentID
+		gw.status, gw.cancelErr = actual, errors.New("cannot be cancelled")
+		_, err := s.RefundPayment(context.Background(), id, &model.RefundRequest{Reason: "order cancelled"})
+		if (err != nil) != want.fails || gw.refunded != want.refunded || statusOf(t, s, id) != want.status {
+			t.Errorf("%s at the provider: %v, refunded %d, stored as %s", actual, err, gw.refunded, statusOf(t, s, id))
+		}
 	}
 }
 
