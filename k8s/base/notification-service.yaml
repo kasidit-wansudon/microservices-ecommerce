@@ -10,7 +10,7 @@ data:
   RABBITMQ_URL: "amqp://guest:guest@rabbitmq:5672/"
   SMTP_HOST: "smtp.mailtrap.io"
   SMTP_PORT: "587"
-  FROM_EMAIL: "noreply@ecommerce.com"
+  FROM_EMAIL: "noreply@example.com"
 ---
 apiVersion: apps/v1
 kind: Deployment

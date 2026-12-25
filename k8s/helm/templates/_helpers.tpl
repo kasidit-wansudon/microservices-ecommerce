@@ -81,3 +81,10 @@ Image pull policy
 {{- define "ecommerce.imagePullPolicy" -}}
 {{- default "IfNotPresent" .Values.global.imagePullPolicy }}
 {{- end }}
+
+{{/*
+Secret with the signing keys and passwords
+*/}}
+{{- define "ecommerce.secretName" -}}
+{{- default "ecommerce-secrets" .Values.secrets.existingSecret }}
+{{- end }}

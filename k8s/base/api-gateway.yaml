@@ -6,13 +6,15 @@ metadata:
   labels:
     app: api-gateway
 data:
-  SERVER_PORT: "8080"
+  PORT: "8080"
   PRODUCT_SERVICE_URL: "http://product-service:8081"
   ORDER_SERVICE_URL: "http://order-service:8082"
   PAYMENT_SERVICE_URL: "http://payment-service:8083"
   USER_SERVICE_URL: "http://user-service:8084"
-  NOTIFICATION_SERVICE_URL: "http://notification-service:8085"
   REDIS_URL: "redis://redis:6379"
+  # The ingress controller. Its X-Forwarded-For is believed, so the rate limit
+  # counts per client and not for all of them together.
+  TRUSTED_PROXIES: "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -80,7 +82,7 @@ metadata:
   labels:
     app: api-gateway
 spec:
-  type: LoadBalancer
+  type: ClusterIP
   selector:
     app: api-gateway
   ports:
