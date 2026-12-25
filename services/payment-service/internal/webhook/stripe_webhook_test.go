@@ -28,7 +28,9 @@ func (r *memoryRepo) Transition(_ context.Context, _, to, _ string, _ ...string)
 	return true, nil
 }
 
-func (r *memoryRepo) GetByID(context.Context, string) (*model.Payment, error) { return &r.payment, nil }
+func (r *memoryRepo) Announce(_ context.Context, _, _ string, send func(*model.Payment) error) error {
+	return send(&r.payment)
+}
 
 type nullPublisher struct{}
 

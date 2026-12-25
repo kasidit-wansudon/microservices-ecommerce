@@ -15,6 +15,8 @@ import (
 	"github.com/kasidit-wansudon/microservices-ecommerce/services/payment-service/internal/repository"
 )
 
+const announceTimeout = 2 * time.Second
+
 // EventPublisher announces results to the other services.
 type EventPublisher interface {
 	Publish(ctx context.Context, routingKey string, payload any) error
@@ -104,8 +106,7 @@ func (s *PaymentService) ProcessPayment(ctx context.Context, req *model.ProcessP
 		return nil, fmt.Errorf("failed to store payment result: %w", err)
 	}
 	if intent.Status == model.PaymentStatusSucceeded {
-		payment.Status = intent.Status
-		if err := s.publish(ctx, payment, ""); err != nil {
+		if err := s.announce(ctx, payment.ID, intent.Status, ""); err != nil {
 			log.Printf("payment %s succeeded but the event was not sent: %v", payment.ID, err)
 		}
 	}
@@ -241,21 +242,14 @@ func (s *PaymentService) settle(ctx context.Context, paymentID, intentID, status
 	if _, err := s.repo.Transition(ctx, paymentID, status, intentID, from...); err != nil {
 		return err
 	}
-	payment, err := s.repo.GetByID(ctx, paymentID)
+	// Also if nothing changed: this may be the second delivery because
+	// announcing it failed the first time.
+	err := s.announce(ctx, paymentID, status, reason)
 	if errors.Is(err, model.ErrNotFound) {
 		log.Printf("ignoring event for unknown payment %s", paymentID)
 		return nil
 	}
-	if err != nil {
-		return err
-	}
-	if payment.Status != status {
-		log.Printf("ignoring late %q event, payment %s is %s", status, paymentID, payment.Status)
-		return nil
-	}
-	// Publish even if nothing changed: this may be the second delivery because
-	// publishing failed the first time.
-	return s.publish(ctx, payment, reason)
+	return err
 }
 
 // MarkRefunded records what the provider has refunded so far in total. Part of
@@ -272,17 +266,24 @@ func (s *PaymentService) MarkRefunded(ctx context.Context, intentID string, tota
 	return s.repo.SyncRefunds(ctx, payment.ID, total)
 }
 
-func (s *PaymentService) publish(ctx context.Context, p *model.Payment, reason string) error {
-	return s.publisher.Publish(ctx, "payment."+p.Status, PaymentEvent{
-		PaymentID:     p.ID,
-		OrderID:       p.OrderID,
-		UserID:        p.UserID,
-		CustomerName:  p.CustomerName,
-		CustomerEmail: p.CustomerEmail,
-		Amount:        float64(p.Amount) / 100,
-		Currency:      strings.ToUpper(p.Currency),
-		Status:        p.Status,
-		FailureReason: reason,
-		Timestamp:     time.Now().UTC().Format(time.RFC3339),
+// announce tells the other services that the payment has reached the status, once.
+// It has its own short limit: a broker that does not answer must not use up the
+// time of a caller who only wants to know whether the payment went through.
+func (s *PaymentService) announce(ctx context.Context, paymentID, status, reason string) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), announceTimeout)
+	defer cancel()
+	return s.repo.Announce(ctx, paymentID, status, func(p *model.Payment) error {
+		return s.publisher.Publish(ctx, "payment."+p.Status, PaymentEvent{
+			PaymentID:     p.ID,
+			OrderID:       p.OrderID,
+			UserID:        p.UserID,
+			CustomerName:  p.CustomerName,
+			CustomerEmail: p.CustomerEmail,
+			Amount:        float64(p.Amount) / 100,
+			Currency:      strings.ToUpper(p.Currency),
+			Status:        p.Status,
+			FailureReason: reason,
+			Timestamp:     time.Now().UTC().Format(time.RFC3339),
+		})
 	})
 }

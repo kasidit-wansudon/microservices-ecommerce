@@ -24,6 +24,10 @@ type PaymentRepository interface {
 	// Transition changes the status if the current one is in from, and reports
 	// whether it did. A non-empty intentID is stored as well.
 	Transition(ctx context.Context, id, to, intentID string, from ...string) (bool, error)
+	// Announce calls send if the payment has the given status and send has not
+	// succeeded for that status before. Others who want to announce the same
+	// payment wait meanwhile.
+	Announce(ctx context.Context, id, status string, send func(*model.Payment) error) error
 	// StartRefund records a refund if that much money is left; amount 0 is
 	// replaced by everything that is left. If an earlier refund of that amount
 	// (or, with amount 0, of any) has no known outcome yet, refund becomes that
@@ -67,6 +71,7 @@ func (r *PostgresPaymentRepository) initTables() error {
 	);
 	ALTER TABLE payments ADD COLUMN IF NOT EXISTS customer_email VARCHAR(255) NOT NULL DEFAULT '';
 	ALTER TABLE payments ADD COLUMN IF NOT EXISTS customer_name VARCHAR(255) NOT NULL DEFAULT '';
+	ALTER TABLE payments ADD COLUMN IF NOT EXISTS announced_status VARCHAR(30) NOT NULL DEFAULT '';
 	CREATE INDEX IF NOT EXISTS idx_payments_order_id ON payments(order_id);
 	CREATE INDEX IF NOT EXISTS idx_payments_stripe_pi ON payments(stripe_payment_intent_id);
 
@@ -115,8 +120,14 @@ func (r *PostgresPaymentRepository) GetByIntentID(ctx context.Context, intentID 
 }
 
 func (r *PostgresPaymentRepository) get(ctx context.Context, where string, arg any) (*model.Payment, error) {
+	return getPayment(ctx, r.db, where, arg)
+}
+
+func getPayment(ctx context.Context, db interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}, where string, arg any) (*model.Payment, error) {
 	p := &model.Payment{}
-	err := r.db.QueryRowContext(ctx, `
+	err := db.QueryRowContext(ctx, `
 		SELECT id, order_id, user_id, amount, currency, status, COALESCE(stripe_payment_intent_id, ''),
 		       idempotency_key, customer_email, customer_name, created_at, updated_at
 		FROM payments `+where, arg).Scan(
@@ -144,6 +155,34 @@ func (r *PostgresPaymentRepository) Transition(ctx context.Context, id, to, inte
 	}
 	n, err := result.RowsAffected()
 	return n > 0, err
+}
+
+// Announce implements PaymentRepository.
+func (r *PostgresPaymentRepository) Announce(ctx context.Context, id, status string, send func(*model.Payment) error) error {
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	p, err := getPayment(ctx, tx, "WHERE id = $1 FOR UPDATE", id)
+	if err != nil {
+		return err
+	}
+	var announced string
+	if err := tx.QueryRowContext(ctx, `SELECT announced_status FROM payments WHERE id = $1`, id).Scan(&announced); err != nil {
+		return fmt.Errorf("query announced status: %w", err)
+	}
+	if p.Status != status || announced == status {
+		return nil
+	}
+	if err := send(p); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE payments SET announced_status = $2 WHERE id = $1`, id, status); err != nil {
+		return fmt.Errorf("store announced status: %w", err)
+	}
+	return tx.Commit()
 }
 
 // StartRefund implements PaymentRepository.

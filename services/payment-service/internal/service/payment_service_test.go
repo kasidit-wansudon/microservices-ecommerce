@@ -84,9 +84,16 @@ type fakePublisher struct {
 	err    error
 	events []string
 	last   PaymentEvent
+	slow   time.Duration
+	silent bool // waits until the caller gives up
 }
 
-func (p *fakePublisher) Publish(_ context.Context, key string, payload any) error {
+func (p *fakePublisher) Publish(ctx context.Context, key string, payload any) error {
+	time.Sleep(p.slow)
+	if p.silent {
+		<-ctx.Done()
+		return ctx.Err()
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.err != nil {
@@ -265,6 +272,61 @@ func TestAsynchronousPayment(t *testing.T) {
 	}
 	if got := statusOf(t, s, first.PaymentID); got != model.PaymentStatusSucceeded || len(pub.events) != 1 {
 		t.Errorf("status %s, events %v", got, pub.events)
+	}
+}
+
+func TestSuccessIsAnnouncedOnce(t *testing.T) {
+	s, _, pub := setup(t)
+	ctx, req := context.Background(), request()
+
+	// Stripe's message arrives while the answer to the charge is being handled.
+	pub.slow = 50 * time.Millisecond
+	id := pay(t, s, req).PaymentID
+	var wg sync.WaitGroup
+	for i := 0; i < 3; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := s.MarkSucceeded(ctx, id, "pi_"+id); err != nil {
+				t.Error(err)
+			}
+		}()
+	}
+	wg.Wait()
+	if !reflect.DeepEqual(pub.events, []string{"payment.succeeded"}) {
+		t.Errorf("events %v", pub.events)
+	}
+
+	// If it could not be sent, Stripe's message is the second chance.
+	pub.events, pub.err = nil, errors.New("broker is down")
+	id = pay(t, s, request()).PaymentID
+	pub.err = nil
+	if err := s.MarkSucceeded(ctx, id, "pi_"+id); err != nil || len(pub.events) != 1 {
+		t.Errorf("events %v, %v", pub.events, err)
+	}
+}
+
+func TestSilentBrokerDoesNotDelayThePayment(t *testing.T) {
+	s, _, pub := setup(t)
+	pub.silent = true
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	start := time.Now()
+	var wg sync.WaitGroup
+	for i := 0; i < 5; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			resp, err := s.ProcessPayment(ctx, request())
+			if err != nil || resp.Status != model.PaymentStatusSucceeded {
+				t.Errorf("got %+v, %v", resp, err)
+			}
+		}()
+	}
+	wg.Wait()
+	if took := time.Since(start); took > 4*time.Second {
+		t.Errorf("the customer waited %s for an e-mail", took)
 	}
 }
 
