@@ -156,7 +156,8 @@ func (cb *CircuitBreaker) RecordFailure(service string) {
 	}
 }
 
-// RecordAborted marks a request whose client went away. It says nothing about
+// RecordAborted marks a request whose client went away or whose answer broke off
+// half way. It says nothing about
 // the health of the service, but it frees the probe slot.
 func (cb *CircuitBreaker) RecordAborted(service string) {
 	sc := cb.getCircuit(service)
@@ -179,16 +180,27 @@ func (cb *CircuitBreaker) Middleware(service string) gin.HandlerFunc {
 			return
 		}
 
+		finished := false
+		defer func() {
+			// The proxy panics when an answer breaks off in the middle. That must
+			// not keep the probe slot, or nobody would get through any more.
+			switch status := c.Writer.Status(); {
+			case !finished, status == proxy.StatusClientClosedRequest:
+				cb.RecordAborted(service)
+			case unreachable(status):
+				cb.RecordFailure(service)
+			default:
+				cb.RecordSuccess(service)
+			}
+		}()
 		c.Next()
-
-		// Record result based on response status code.
-		switch status := c.Writer.Status(); {
-		case status == proxy.StatusClientClosedRequest:
-			cb.RecordAborted(service)
-		case status >= http.StatusInternalServerError:
-			cb.RecordFailure(service)
-		default:
-			cb.RecordSuccess(service)
-		}
+		finished = true
 	}
+}
+
+// unreachable reports whether the status means that the service did not answer.
+// A plain 500 does not count: the service is there and had trouble with this one
+// request, which is no reason to turn everybody else away.
+func unreachable(status int) bool {
+	return status == http.StatusBadGateway || status == http.StatusServiceUnavailable || status == http.StatusGatewayTimeout
 }
