@@ -94,7 +94,7 @@ func toStatus(err error) error {
 		return status.Error(codes.InvalidArgument, err.Error())
 	case errors.Is(err, model.ErrNotFound):
 		return status.Error(codes.NotFound, err.Error())
-	case errors.Is(err, model.ErrDeclined):
+	case errors.Is(err, model.ErrDeclined), errors.Is(err, model.ErrRefused):
 		return status.Error(codes.FailedPrecondition, err.Error())
 	default:
 		log.Printf("internal error: %v", err)

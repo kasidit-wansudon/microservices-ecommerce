@@ -6,10 +6,13 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"reflect"
+	"slices"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -18,7 +21,8 @@ import (
 	"github.com/kasidit-wansudon/microservices-ecommerce/services/payment-service/internal/repository"
 )
 
-// fakeGateway behaves like Stripe: it charges once per payment ID.
+// fakeGateway behaves like Stripe: it charges once per payment ID and refunds
+// once per refund ID.
 type fakeGateway struct {
 	gateway.Simulated
 	mu        sync.Mutex
@@ -28,6 +32,10 @@ type fakeGateway struct {
 	cancelled int
 	refunded  int64
 	refundErr error
+	refundIDs []string
+	// loseAnswer carries the next refund out, but reports a network error;
+	// hang waits until the caller gives up, and does nothing.
+	loseAnswer, hang bool
 }
 
 func (g *fakeGateway) Create(_ context.Context, p *model.Payment, _ string) (*gateway.Intent, error) {
@@ -46,13 +54,27 @@ func (g *fakeGateway) Get(_ context.Context, id string) (*gateway.Intent, error)
 
 func (g *fakeGateway) Cancel(context.Context, string) error { g.cancelled++; return nil }
 
-func (g *fakeGateway) Refund(_ context.Context, _ string, r *model.Refund) (string, error) {
+func (g *fakeGateway) Refund(ctx context.Context, _ string, r *model.Refund) (string, error) {
+	if g.hang {
+		<-ctx.Done()
+		return "", ctx.Err()
+	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.refundErr != nil {
 		return "", g.refundErr
 	}
-	g.refunded += r.Amount
+	if !slices.Contains(g.refundIDs, r.ID) {
+		if g.refunded+r.Amount > 1000 {
+			return "", fmt.Errorf("%w: greater than unrefunded amount", model.ErrRefused)
+		}
+		g.refundIDs = append(g.refundIDs, r.ID)
+		g.refunded += r.Amount
+	}
+	if g.loseAnswer {
+		g.loseAnswer = false
+		return "", errors.New("connection reset")
+	}
 	return "re_" + r.ID, nil
 }
 
@@ -260,15 +282,148 @@ func TestRefundOfAnOpenPaymentCancelsIt(t *testing.T) {
 	}
 }
 
-func TestRefundMadeInTheDashboard(t *testing.T) {
-	s, _, _ := setup(t)
+func TestRefundWithoutAnAnswerIsContinued(t *testing.T) {
+	ctx := context.Background()
+	refund := func(s *PaymentService, id string, amount int64) error {
+		_, err := s.RefundPayment(ctx, id, &model.RefundRequest{Amount: amount, Reason: "test"})
+		return err
+	}
+
+	t.Run("provider too slow", func(t *testing.T) {
+		s, gw, _ := setup(t)
+		id := pay(t, s, request()).PaymentID
+		gw.hang = true
+		short, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+		defer cancel()
+		if _, err := s.RefundPayment(short, id, &model.RefundRequest{Reason: "order cancelled"}); err == nil {
+			t.Fatal("expected an error")
+		}
+		gw.hang = false
+		if err := refund(s, id, 0); err != nil {
+			t.Fatal(err)
+		}
+		if gw.refunded != 1000 || statusOf(t, s, id) != model.PaymentStatusRefunded {
+			t.Errorf("refunded %d of 1000, status %s", gw.refunded, statusOf(t, s, id))
+		}
+	})
+
+	t.Run("answer lost", func(t *testing.T) {
+		s, gw, _ := setup(t)
+		id := pay(t, s, request()).PaymentID
+		gw.loseAnswer = true
+		if err := refund(s, id, 400); err == nil {
+			t.Fatal("expected an error")
+		}
+		if err := refund(s, id, 400); err != nil || gw.refunded != 400 {
+			t.Fatalf("repeated refund of 400: paid out %d, %v", gw.refunded, err)
+		}
+		if err := refund(s, id, 400); err != nil || gw.refunded != 800 {
+			t.Errorf("a new refund of the same amount: paid out %d, %v", gw.refunded, err)
+		}
+	})
+
+	t.Run("everything, after a part without an answer", func(t *testing.T) {
+		s, gw, _ := setup(t)
+		id := pay(t, s, request()).PaymentID
+		gw.loseAnswer = true
+		_ = refund(s, id, 400)
+		if err := refund(s, id, 0); err != nil || gw.refunded != 1000 || statusOf(t, s, id) != model.PaymentStatusRefunded {
+			t.Errorf("refunded %d of 1000, status %s, %v", gw.refunded, statusOf(t, s, id), err)
+		}
+	})
+
+	t.Run("two at the same time", func(t *testing.T) {
+		s, gw, _ := setup(t)
+		id := pay(t, s, request()).PaymentID
+		var wg sync.WaitGroup
+		for i := 0; i < 5; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if err := refund(s, id, 0); err != nil {
+					t.Error(err)
+				}
+			}()
+		}
+		wg.Wait()
+		if gw.refunded != 1000 || len(gw.refundIDs) != 1 {
+			t.Errorf("paid out %d in %d refunds", gw.refunded, len(gw.refundIDs))
+		}
+	})
+}
+
+func TestRefundOfAFailedPaymentIsHarmless(t *testing.T) {
+	s, gw, _ := setup(t)
+	gw.status = model.PaymentStatusProcessing
 	id := pay(t, s, request()).PaymentID
-	if err := s.MarkRefunded(context.Background(), "pi_"+id, true); err != nil {
+	if err := s.MarkFailed(context.Background(), id, "pi_"+id, "card declined"); err != nil {
 		t.Fatal(err)
 	}
-	if got := statusOf(t, s, id); got != model.PaymentStatusRefunded {
-		t.Errorf("status %s", got)
+	if _, err := s.RefundPayment(context.Background(), id, &model.RefundRequest{Reason: "order cancelled"}); err != nil {
+		t.Error(err)
 	}
+	if gw.refunded != 0 {
+		t.Errorf("refunded %d of a payment nobody made", gw.refunded)
+	}
+}
+
+func TestRefundMadeInTheDashboard(t *testing.T) {
+	ctx, everything := context.Background(), &model.RefundRequest{Reason: "order cancelled"}
+	// dashboard refunds at the provider and delivers its message, twice.
+	dashboard := func(t *testing.T, s *PaymentService, gw *fakeGateway, id string, amount int64) {
+		t.Helper()
+		gw.refunded += amount
+		for i := 0; i < 2; i++ {
+			if err := s.MarkRefunded(ctx, "pi_"+id, gw.refunded); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	t.Run("full", func(t *testing.T) {
+		s, gw, _ := setup(t)
+		id := pay(t, s, request()).PaymentID
+		dashboard(t, s, gw, id, 1000)
+		if got := statusOf(t, s, id); got != model.PaymentStatusRefunded {
+			t.Errorf("status %s", got)
+		}
+	})
+
+	t.Run("partial, then the order is cancelled", func(t *testing.T) {
+		s, gw, _ := setup(t)
+		id := pay(t, s, request()).PaymentID
+		dashboard(t, s, gw, id, 300)
+		if got := statusOf(t, s, id); got != model.PaymentStatusPartiallyRefunded {
+			t.Errorf("status %s", got)
+		}
+		r, err := s.RefundPayment(ctx, id, everything)
+		if err != nil || r.Amount != 700 || gw.refunded != 1000 || statusOf(t, s, id) != model.PaymentStatusRefunded {
+			t.Errorf("got %+v, %v, refunded %d, status %s", r, err, gw.refunded, statusOf(t, s, id))
+		}
+	})
+
+	t.Run("message about a refund of our own", func(t *testing.T) {
+		s, gw, _ := setup(t)
+		id := pay(t, s, request()).PaymentID
+		gw.loseAnswer = true
+		_, _ = s.RefundPayment(ctx, id, &model.RefundRequest{Amount: 400, Reason: "test"})
+		dashboard(t, s, gw, id, 0) // the message arrives although the answer was lost
+		if r, err := s.RefundPayment(ctx, id, everything); err != nil || r.Amount != 600 || gw.refunded != 1000 {
+			t.Errorf("got %+v, %v, refunded %d", r, err, gw.refunded)
+		}
+	})
+
+	t.Run("while a larger one is still open", func(t *testing.T) {
+		s, gw, _ := setup(t)
+		id := pay(t, s, request()).PaymentID
+		gw.refundErr = errors.New("stripe is down")
+		_, _ = s.RefundPayment(ctx, id, everything)
+		gw.refundErr = nil
+		dashboard(t, s, gw, id, 300)
+		if _, err := s.RefundPayment(ctx, id, everything); err != nil || gw.refunded != 1000 {
+			t.Errorf("refunded %d of 1000, %v", gw.refunded, err)
+		}
+	})
 }
 
 // The order and the notification service read the same file.

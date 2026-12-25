@@ -129,6 +129,8 @@ func respondError(c *gin.Context, err error) {
 		c.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
 	case errors.Is(err, model.ErrDeclined):
 		c.JSON(http.StatusPaymentRequired, gin.H{"error": err.Error()})
+	case errors.Is(err, model.ErrRefused):
+		c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
 	default:
 		log.Printf("%s %s: %v", c.Request.Method, c.Request.URL.Path, err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "internal server error"})

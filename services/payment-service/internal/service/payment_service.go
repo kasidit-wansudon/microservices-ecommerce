@@ -127,66 +127,90 @@ func (s *PaymentService) GetPaymentByOrderID(ctx context.Context, orderID string
 
 // RefundPayment gives money back. Amount 0 means everything that is left, and
 // then it is safe to repeat. A payment that was not completed is cancelled.
+//
+// model.ErrRefused means that the money stays where it is. After any other error
+// of the provider nobody knows; the refund stays open, and the next request for
+// the same amount (or for everything) continues it.
 func (s *PaymentService) RefundPayment(ctx context.Context, paymentID string, req *model.RefundRequest) (*model.Refund, error) {
-	payment, err := s.repo.GetByID(ctx, paymentID)
-	if err != nil {
-		return nil, err
-	}
-
-	refund := &model.Refund{
-		ID:        uuid.New().String(),
-		PaymentID: paymentID,
-		Amount:    req.Amount,
-		Reason:    req.Reason,
-		Status:    model.PaymentStatusPending,
-	}
-
-	switch payment.Status {
-	case model.PaymentStatusPending, model.PaymentStatusProcessing:
-		if payment.StripePaymentIntentID != "" {
-			if err := s.gateway.Cancel(ctx, payment.StripePaymentIntentID); err != nil {
-				return nil, err
-			}
-		}
-		if _, err := s.repo.Transition(ctx, paymentID, model.PaymentStatusCancelled, "",
-			model.PaymentStatusPending, model.PaymentStatusProcessing); err != nil {
+	var done *model.Refund
+	for {
+		payment, err := s.repo.GetByID(ctx, paymentID)
+		if err != nil {
 			return nil, err
 		}
-		refund.Amount, refund.Status = 0, model.PaymentStatusCancelled
-		return refund, nil
+		refund := &model.Refund{
+			ID:        uuid.New().String(),
+			PaymentID: paymentID,
+			Amount:    req.Amount,
+			Reason:    req.Reason,
+			Status:    model.PaymentStatusPending,
+		}
 
-	case model.PaymentStatusCancelled, model.PaymentStatusRefunded:
-		if req.Amount == 0 {
+		switch payment.Status {
+		case model.PaymentStatusPending, model.PaymentStatusProcessing:
+			if payment.StripePaymentIntentID != "" {
+				if err := s.gateway.Cancel(ctx, payment.StripePaymentIntentID); err != nil {
+					return nil, err
+				}
+			}
+			if _, err := s.repo.Transition(ctx, paymentID, model.PaymentStatusCancelled, "",
+				model.PaymentStatusPending, model.PaymentStatusProcessing); err != nil {
+				return nil, err
+			}
+			refund.Amount, refund.Status = 0, model.PaymentStatusCancelled
+			return refund, nil
+
+		case model.PaymentStatusSucceeded, model.PaymentStatusPartiallyRefunded:
+			// handled below
+
+		default: // cancelled, failed or refunded
+			if req.Amount != 0 {
+				return nil, fmt.Errorf("%w: nothing left to refund", model.ErrInvalid)
+			}
+			if done != nil {
+				return done, nil
+			}
 			refund.Status = payment.Status
 			return refund, nil
 		}
-		return nil, fmt.Errorf("%w: nothing left to refund", model.ErrInvalid)
 
-	case model.PaymentStatusSucceeded, model.PaymentStatusPartiallyRefunded:
-		// handled below
-
-	default:
-		return nil, fmt.Errorf("%w: payment cannot be refunded in status %s", model.ErrInvalid, payment.Status)
+		// Record the refund first: this checks the amount under a lock, so two
+		// refunds at the same time cannot give back more than was paid.
+		if err := s.repo.StartRefund(ctx, refund); err != nil {
+			return nil, err
+		}
+		if refund.Status == model.PaymentStatusRefunded {
+			return refund, nil // another request was faster
+		}
+		if err := s.payOut(ctx, payment.StripePaymentIntentID, refund); err != nil {
+			return nil, err
+		}
+		if req.Amount != 0 {
+			return refund, nil
+		}
+		done = refund // it may have been an older, partial one: look again
 	}
+}
 
-	// Record the refund first: this checks the amount under a lock, so two
-	// refunds at the same time cannot give back more than was paid.
-	if err := s.repo.StartRefund(ctx, refund); err != nil {
-		return nil, err
+// payOut asks the provider for a recorded refund and stores the outcome.
+func (s *PaymentService) payOut(ctx context.Context, intentID string, refund *model.Refund) error {
+	refundID, gwErr := s.gateway.Refund(ctx, intentID, refund)
+	if gwErr != nil && !errors.Is(gwErr, model.ErrRefused) {
+		return fmt.Errorf("refund %s has no known outcome yet: %w", refund.ID, gwErr)
 	}
-	refundID, gwErr := s.gateway.Refund(ctx, payment.StripePaymentIntentID, refund)
 	refund.StripeRefundID = refundID
 	refund.Status = model.PaymentStatusSucceeded
 	if gwErr != nil {
 		refund.Status = model.PaymentStatusFailed
 	}
+
+	// The provider may have used up the caller's time.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
 	if err := s.repo.FinishRefund(ctx, refund); err != nil {
-		return nil, fmt.Errorf("failed to store refund %s: %w", refund.ID, err)
+		return fmt.Errorf("failed to store refund %s: %w", refund.ID, err)
 	}
-	if gwErr != nil {
-		return nil, gwErr
-	}
-	return refund, nil
+	return gwErr
 }
 
 // MarkSucceeded handles the provider's message that a payment went through. An
@@ -225,9 +249,9 @@ func (s *PaymentService) settle(ctx context.Context, paymentID, intentID, status
 	return s.publish(ctx, payment, reason)
 }
 
-// MarkRefunded records a refund the provider reports, for example one that was
-// made by hand in the Stripe dashboard.
-func (s *PaymentService) MarkRefunded(ctx context.Context, intentID string, full bool) error {
+// MarkRefunded records what the provider has refunded so far in total. Part of
+// it may have been made by hand in the Stripe dashboard.
+func (s *PaymentService) MarkRefunded(ctx context.Context, intentID string, total int64) error {
 	payment, err := s.repo.GetByIntentID(ctx, intentID)
 	if errors.Is(err, model.ErrNotFound) {
 		log.Printf("ignoring refund of unknown intent %s", intentID)
@@ -236,12 +260,7 @@ func (s *PaymentService) MarkRefunded(ctx context.Context, intentID string, full
 	if err != nil {
 		return err
 	}
-	status := model.PaymentStatusPartiallyRefunded
-	if full {
-		status = model.PaymentStatusRefunded
-	}
-	_, err = s.repo.Transition(ctx, payment.ID, status, "", model.PaymentStatusSucceeded, model.PaymentStatusPartiallyRefunded)
-	return err
+	return s.repo.SyncRefunds(ctx, payment.ID, total)
 }
 
 func (s *PaymentService) publish(ctx context.Context, p *model.Payment, reason string) error {

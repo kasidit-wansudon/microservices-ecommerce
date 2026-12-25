@@ -93,7 +93,7 @@ func (h *StripeWebhookHandler) handle(c *gin.Context, event *stripe.Event) error
 		if charge.PaymentIntent == nil {
 			return nil
 		}
-		return h.payments.MarkRefunded(ctx, charge.PaymentIntent.ID, charge.AmountRefunded >= charge.Amount)
+		return h.payments.MarkRefunded(ctx, charge.PaymentIntent.ID, charge.AmountRefunded)
 	}
 	return nil
 }

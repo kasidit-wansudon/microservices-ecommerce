@@ -28,7 +28,9 @@ type Gateway interface {
 	Create(ctx context.Context, p *model.Payment, paymentMethodID string) (*Intent, error)
 	Get(ctx context.Context, intentID string) (*Intent, error)
 	Cancel(ctx context.Context, intentID string) error
-	// Refund returns the provider's refund ID.
+	// Refund returns the provider's refund ID. It is safe to repeat for the same
+	// refund. model.ErrRefused means the provider said no; any other error means
+	// that the outcome is unknown.
 	Refund(ctx context.Context, intentID string, r *model.Refund) (string, error)
 }
 
@@ -69,10 +71,8 @@ func (s *Stripe) Create(ctx context.Context, p *model.Payment, paymentMethodID s
 
 	pi, err := s.api.PaymentIntents.New(params)
 	if err != nil {
-		var stripeErr *stripe.Error
-		if errors.As(err, &stripeErr) && stripeErr.HTTPStatusCode >= 400 && stripeErr.HTTPStatusCode < 500 &&
-			stripeErr.HTTPStatusCode != 409 && stripeErr.HTTPStatusCode != 429 {
-			return nil, fmt.Errorf("%w: %s", model.ErrDeclined, stripeErr.Msg)
+		if msg, refused := refusal(err); refused {
+			return nil, fmt.Errorf("%w: %s", model.ErrDeclined, msg)
 		}
 		return nil, fmt.Errorf("create PaymentIntent: %w", err)
 	}
@@ -113,9 +113,23 @@ func (s *Stripe) Refund(ctx context.Context, intentID string, r *model.Refund) (
 
 	refund, err := s.api.Refunds.New(params)
 	if err != nil {
+		if msg, refused := refusal(err); refused {
+			return "", fmt.Errorf("%w: %s", model.ErrRefused, msg)
+		}
 		return "", fmt.Errorf("create refund: %w", err)
 	}
 	return refund.ID, nil
+}
+
+// refusal tells an answer of Stripe that nothing was done from an error after
+// which nobody knows.
+func refusal(err error) (msg string, refused bool) {
+	var stripeErr *stripe.Error
+	if errors.As(err, &stripeErr) && stripeErr.HTTPStatusCode >= 400 && stripeErr.HTTPStatusCode < 500 &&
+		stripeErr.HTTPStatusCode != 409 && stripeErr.HTTPStatusCode != 429 {
+		return stripeErr.Msg, true
+	}
+	return "", false
 }
 
 func toIntent(pi *stripe.PaymentIntent) *Intent {

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/google/uuid"
 	"github.com/lib/pq"
 
 	"github.com/kasidit-wansudon/microservices-ecommerce/services/payment-service/internal/model"
@@ -24,10 +25,16 @@ type PaymentRepository interface {
 	// whether it did. A non-empty intentID is stored as well.
 	Transition(ctx context.Context, id, to, intentID string, from ...string) (bool, error)
 	// StartRefund records a refund if that much money is left; amount 0 is
-	// replaced by everything that is left.
+	// replaced by everything that is left. If an earlier refund of that amount
+	// (or, with amount 0, of any) has no known outcome yet, refund becomes that
+	// one, so that it is continued instead of paid out a second time. If there
+	// was nothing left for amount 0, the status is "refunded".
 	StartRefund(ctx context.Context, refund *model.Refund) error
 	// FinishRefund stores the outcome and updates the payment's status.
 	FinishRefund(ctx context.Context, refund *model.Refund) error
+	// SyncRefunds records what was refunded without this service, given the
+	// total the provider has refunded so far.
+	SyncRefunds(ctx context.Context, paymentID string, total int64) error
 }
 
 // PostgresPaymentRepository is the PostgreSQL implementation of PaymentRepository.
@@ -147,29 +154,41 @@ func (r *PostgresPaymentRepository) StartRefund(ctx context.Context, refund *mod
 	}
 	defer tx.Rollback()
 
-	var left int64
-	if err := tx.QueryRowContext(ctx, `SELECT amount FROM payments WHERE id = $1 FOR UPDATE`, refund.PaymentID).Scan(&left); err != nil {
-		return fmt.Errorf("lock payment: %w", err)
+	paid, err := lockPayment(ctx, tx, refund.PaymentID)
+	if err != nil {
+		return err
 	}
-	var refunded int64
-	if err := tx.QueryRowContext(ctx, `
-		SELECT COALESCE(SUM(amount), 0) FROM refunds WHERE payment_id = $1 AND status <> $2`,
-		refund.PaymentID, model.PaymentStatusFailed).Scan(&refunded); err != nil {
-		return fmt.Errorf("sum refunds: %w", err)
-	}
-	left -= refunded
 
+	err = tx.QueryRowContext(ctx, `
+		SELECT id, amount, reason, created_at FROM refunds
+		WHERE payment_id = $1 AND status = $2 AND (amount = $3 OR $3 = 0)
+		ORDER BY created_at, id LIMIT 1`,
+		refund.PaymentID, model.PaymentStatusPending, refund.Amount,
+	).Scan(&refund.ID, &refund.Amount, &refund.Reason, &refund.CreatedAt)
+	if err == nil {
+		return nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("look for an open refund: %w", err)
+	}
+
+	given, err := sumRefunds(ctx, tx, refund.PaymentID, model.PaymentStatusPending, model.PaymentStatusSucceeded)
+	if err != nil {
+		return err
+	}
+	left := paid - given
 	if refund.Amount == 0 {
+		if left <= 0 {
+			refund.Status = model.PaymentStatusRefunded
+			return nil
+		}
 		refund.Amount = left
 	}
 	if refund.Amount <= 0 || refund.Amount > left {
 		return fmt.Errorf("%w: only %d is left to refund", model.ErrInvalid, left)
 	}
-	if err := tx.QueryRowContext(ctx, `
-		INSERT INTO refunds (id, payment_id, amount, reason, status) VALUES ($1, $2, $3, $4, $5)
-		RETURNING created_at`,
-		refund.ID, refund.PaymentID, refund.Amount, refund.Reason, refund.Status).Scan(&refund.CreatedAt); err != nil {
-		return fmt.Errorf("store refund: %w", err)
+	if err := insertRefund(ctx, tx, refund); err != nil {
+		return err
 	}
 	return tx.Commit()
 }
@@ -183,22 +202,128 @@ func (r *PostgresPaymentRepository) FinishRefund(ctx context.Context, refund *mo
 	defer tx.Rollback()
 
 	// Same lock as StartRefund, so that the sum below is final.
-	if _, err := tx.ExecContext(ctx, `SELECT 1 FROM payments WHERE id = $1 FOR UPDATE`, refund.PaymentID); err != nil {
+	if _, err := lockPayment(ctx, tx, refund.PaymentID); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE refunds SET status = $2, stripe_refund_id = $3 WHERE id = $1`,
-		refund.ID, refund.Status, refund.StripeRefundID); err != nil {
+	// Two requests may have continued the same refund. A success stays one.
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE refunds SET status = $2, stripe_refund_id = $3
+		WHERE id = $1 AND (status = $4 OR $2 = $5)`,
+		refund.ID, refund.Status, refund.StripeRefundID,
+		model.PaymentStatusPending, model.PaymentStatusSucceeded); err != nil {
 		return err
 	}
 	if refund.Status == model.PaymentStatusSucceeded {
-		if _, err := tx.ExecContext(ctx, `
-			UPDATE payments p SET updated_at = NOW(), status = CASE
-				WHEN (SELECT SUM(amount) FROM refunds WHERE payment_id = p.id AND status = $2) >= p.amount THEN $3
-				ELSE $4 END
-			WHERE id = $1`,
-			refund.PaymentID, model.PaymentStatusSucceeded, model.PaymentStatusRefunded, model.PaymentStatusPartiallyRefunded); err != nil {
+		if err := updateRefundedStatus(ctx, tx, refund.PaymentID); err != nil {
 			return err
 		}
 	}
 	return tx.Commit()
+}
+
+// SyncRefunds implements PaymentRepository.
+func (r *PostgresPaymentRepository) SyncRefunds(ctx context.Context, paymentID string, total int64) error {
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	paid, err := lockPayment(ctx, tx, paymentID)
+	if err != nil {
+		return err
+	}
+	known, err := sumRefunds(ctx, tx, paymentID, model.PaymentStatusSucceeded)
+	if err != nil {
+		return err
+	}
+	unknown := min(total, paid) - known
+	if unknown <= 0 {
+		return nil // reported by the refund itself, or an old message
+	}
+
+	// First of all this is news about our own refunds whose answer was lost.
+	rows, err := tx.QueryContext(ctx, `
+		SELECT id, amount FROM refunds WHERE payment_id = $1 AND status = $2 ORDER BY created_at, id`,
+		paymentID, model.PaymentStatusPending)
+	if err != nil {
+		return fmt.Errorf("open refunds: %w", err)
+	}
+	defer rows.Close()
+	var done []string
+	for rows.Next() {
+		var id string
+		var amount int64
+		if err := rows.Scan(&id, &amount); err != nil {
+			return fmt.Errorf("open refunds: %w", err)
+		}
+		if amount <= unknown {
+			unknown -= amount
+			done = append(done, id)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("open refunds: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE refunds SET status = $2 WHERE id = ANY($1)`,
+		pq.Array(done), model.PaymentStatusSucceeded); err != nil {
+		return err
+	}
+	if unknown > 0 {
+		if err := insertRefund(ctx, tx, &model.Refund{
+			ID: uuid.NewString(), PaymentID: paymentID, Amount: unknown,
+			Reason: "refunded at the payment provider", Status: model.PaymentStatusSucceeded,
+		}); err != nil {
+			return err
+		}
+	}
+	// What is larger than the rest can no longer happen.
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE refunds SET status = $2 WHERE payment_id = $1 AND status = $3 AND amount > $4 - (
+			SELECT COALESCE(SUM(amount), 0) FROM refunds WHERE payment_id = $1 AND status = $5)`,
+		paymentID, model.PaymentStatusFailed, model.PaymentStatusPending, paid, model.PaymentStatusSucceeded); err != nil {
+		return err
+	}
+	if err := updateRefundedStatus(ctx, tx, paymentID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// lockPayment makes everybody else who changes refunds of the payment wait, and
+// returns the amount that was paid.
+func lockPayment(ctx context.Context, tx *sql.Tx, id string) (paid int64, err error) {
+	if err := tx.QueryRowContext(ctx, `SELECT amount FROM payments WHERE id = $1 FOR UPDATE`, id).Scan(&paid); err != nil {
+		return 0, fmt.Errorf("lock payment: %w", err)
+	}
+	return paid, nil
+}
+
+func sumRefunds(ctx context.Context, tx *sql.Tx, paymentID string, status ...string) (sum int64, err error) {
+	if err := tx.QueryRowContext(ctx, `
+		SELECT COALESCE(SUM(amount), 0) FROM refunds WHERE payment_id = $1 AND status = ANY($2)`,
+		paymentID, pq.Array(status)).Scan(&sum); err != nil {
+		return 0, fmt.Errorf("sum refunds: %w", err)
+	}
+	return sum, nil
+}
+
+func insertRefund(ctx context.Context, tx *sql.Tx, refund *model.Refund) error {
+	if err := tx.QueryRowContext(ctx, `
+		INSERT INTO refunds (id, payment_id, amount, reason, status) VALUES ($1, $2, $3, $4, $5)
+		RETURNING created_at`,
+		refund.ID, refund.PaymentID, refund.Amount, refund.Reason, refund.Status).Scan(&refund.CreatedAt); err != nil {
+		return fmt.Errorf("store refund: %w", err)
+	}
+	return nil
+}
+
+func updateRefundedStatus(ctx context.Context, tx *sql.Tx, paymentID string) error {
+	_, err := tx.ExecContext(ctx, `
+		UPDATE payments p SET updated_at = NOW(), status = CASE
+			WHEN (SELECT SUM(amount) FROM refunds WHERE payment_id = p.id AND status = $2) >= p.amount THEN $3
+			ELSE $4 END
+		WHERE id = $1 AND status IN ($2, $4)`,
+		paymentID, model.PaymentStatusSucceeded, model.PaymentStatusRefunded, model.PaymentStatusPartiallyRefunded)
+	return err
 }

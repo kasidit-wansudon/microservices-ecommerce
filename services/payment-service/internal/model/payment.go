@@ -10,6 +10,7 @@ var (
 	ErrInvalid  = errors.New("invalid request")
 	ErrNotFound = errors.New("payment not found")
 	ErrDeclined = errors.New("payment declined")
+	ErrRefused  = errors.New("refund refused")
 )
 
 // Payment status constants.
