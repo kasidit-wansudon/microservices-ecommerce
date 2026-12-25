@@ -60,7 +60,7 @@ make test-all                          # Go and Node tests
 cd api-gateway && E2E=1 go test ./e2e  # starts the platform with Docker and buys something, twice
 ```
 
-Tests that need PostgreSQL are skipped unless you name an empty database. For the product and payment service: `TEST_DATABASE_URL=postgres://... go test ./...`. For the user service: `TEST_DATABASE=1 DATABASE_HOST=... DATABASE_NAME=... npm test`.
+Tests that need PostgreSQL are skipped unless you name an empty database. For the product, order and payment service: `TEST_DATABASE_URL=postgres://... go test ./...`. For the user service: `TEST_DATABASE=1 DATABASE_HOST=... DATABASE_NAME=... npm test`.
 
 The files in `contracts/` are the messages on RabbitMQ. The sender and the receiver both test against them.
 
@@ -86,8 +86,9 @@ The ingress answers at `api.ecommerce.local`. The manifests are checked against 
 - No shopping cart, no web shop, no push notifications (they are only logged).
 - Search is a simple text match in PostgreSQL, not a search engine.
 - The services trust the identity headers from the gateway. Do not expose them directly.
-- The saga keeps no log of its steps. If the order service is killed in the middle of an order, reserved stock stays reserved until somebody releases it. A payment that went through is still picked up through its event.
-- If RabbitMQ is down, orders still work, but the e-mail for an order made in that time is lost.
+- The saga keeps no log of its steps, and nothing finishes a broken one by itself. If the order service is killed in the middle of an order, or a service is down while an order is undone, stock stays reserved or a refund stays open until somebody cancels the order (again). For an order that was being created this works after a minute. A payment that went through is still picked up through its event.
+- Unpaid orders do not expire. An order without `payment_method_id` holds its stock until it is paid or cancelled.
+- If RabbitMQ is down, orders still work, but the e-mails for an order made in that time can be lost.
 - Refresh tokens are not stored, so a single one cannot be revoked before it expires after seven days.
 - One currency (USD), one tax rate (8 %), one shipping price.
 

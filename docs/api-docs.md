@@ -58,7 +58,7 @@ Public endpoints (no auth required):
 | GET | `/api/v1/orders/:id` | Get an own order |
 | GET | `/api/v1/orders` | List own orders; admin: `?user_id=` for somebody else |
 | PUT | `/api/v1/orders/:id/status` | Set `shipping` or `delivered` (admin) |
-| POST | `/api/v1/orders/:id/cancel` | Cancel an own order that was not shipped: refund and return to stock |
+| POST | `/api/v1/orders/:id/cancel` | Cancel an own order that was not shipped: refund and return to stock. Can be repeated |
 
 ### Payments
 | Method | Path | Description |
@@ -98,9 +98,11 @@ The products, orders, payments and the gateway answer with
 
 A refused order (`409`: not enough stock, card declined) also contains the cancelled `order`. The user service uses the format of NestJS: `{"statusCode": 400, "message": ["..."], "error": "Bad Request"}`.
 
+If cancelling answers `500` with "the order is cancelled, but ...", the refund or the return to stock is not certain yet. Send the request again.
+
 ## Pagination
 
-The product list and search take `page` (default 1), `page_size` (default 20, at most 100), `sort` (`name`, `price`, `stock`, `created_at`, `updated_at`) and `order` (`asc`, `desc`), and answer with
+The product list and search take `page` (default 1, at most 1000000), `page_size` (default 20, at most 100), `sort` (`name`, `price`, `stock`, `created_at`, `updated_at`) and `order` (`asc`, `desc`), and answer with
 
 ```json
 {"products": [], "total": 150, "page": 1, "page_size": 20, "total_pages": 8}

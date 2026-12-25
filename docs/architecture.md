@@ -14,7 +14,7 @@ Every call that changes something can be repeated safely, because after a timeou
 
 - `ReserveInventory` and `ReleaseInventory` keep one row per order and product.
 - `ProcessPayment` has an idempotency key, stored under a unique index before Stripe is asked. Stripe gets a key as well.
-- `RefundPayment` with amount 0 means "everything that is left". Refunds are recorded under a lock, so parallel ones cannot exceed the payment.
+- `RefundPayment` with amount 0 means "everything that is left". Refunds are recorded under a lock, so parallel ones cannot exceed the payment. If the answer of Stripe is late or lost, the refund stays open, and the next request for the same amount or for everything continues it under the same key. Refunds made in the Stripe dashboard are counted when their webhook arrives.
 
 ## Events (RabbitMQ)
 
@@ -25,7 +25,7 @@ Every call that changes something can be repeated safely, because after a timeou
 | `order_events` | `order.cancelled` | cancelled after it had been accepted | notification |
 | `payment_events` | `payment.succeeded`, `payment.failed` | Stripe has decided | notification, order |
 
-The formats are in `contracts/`. Senders wait for the broker's confirmation. The notification service tries a message four times, then moves it to `notification.<key>.dlq`.
+The formats are in `contracts/`. Senders wait for the broker's confirmation, but at most two seconds, and after such a wait they leave the broker alone for five. A payment result that was sent is not sent again when Stripe reports it too. The notification service tries a message four times, then moves it to `notification.<key>.dlq`.
 
 ## Order status
 
@@ -37,7 +37,10 @@ pending ──► confirmed ──► shipping ──► delivered
    └────────────┴──► cancelled
 ```
 
-Cancelling is possible until the order ships. It claims the order first, then refunds, then returns the stock. If the refund fails, the order goes back to its previous status and the request can be repeated.
+Cancelling is possible until the order ships. It claims the order first, then refunds, then returns the stock.
+
+- If the refund is refused, the order goes back to its previous status.
+- If nobody knows whether the refund went through, or the stock could not be returned, the order stays cancelled and the answer is an error. Cancelling again finishes the rest. The same helps after the order service was killed half way.
 
 ## Identity
 
@@ -45,4 +48,4 @@ The gateway verifies the access token (HS256, 15 minutes), removes any `X-User-*
 
 ## Failure handling in the gateway
 
-After five errors in a row a service is not called for 30 seconds; then a single request tests whether it is back. If Redis is down, requests are let through without a limit.
+If a service cannot be reached (502, 503, 504) five times in a row, it is not called for 30 seconds; then a single request tests whether it is back. A 500 does not count, because the service did answer. Bodies above 1 MB are refused with 413. If Redis is down, requests are let through without a limit.
