@@ -153,7 +153,7 @@ func (r *PostgresProductRepository) GetByID(ctx context.Context, id string) (*mo
 		return nil, nil
 	}
 	if err != nil {
-		return nil, fmt.Errorf("failed to get product: %w", err)
+		return nil, fmt.Errorf("failed to get product: %w", translate(err))
 	}
 	return product, nil
 }
@@ -198,7 +198,7 @@ func (r *PostgresProductRepository) Delete(ctx context.Context, id string) error
 	query := `DELETE FROM products WHERE id = $1`
 	result, err := r.db.ExecContext(ctx, query, id)
 	if err != nil {
-		return fmt.Errorf("failed to delete product: %w", err)
+		return fmt.Errorf("failed to delete product: %w", translate(err))
 	}
 
 	rows, err := result.RowsAffected()
@@ -224,7 +224,7 @@ func (r *PostgresProductRepository) List(ctx context.Context, params model.ListP
 	var total int
 	countQuery := `SELECT COUNT(*) FROM products WHERE active`
 	if err := r.db.QueryRowContext(ctx, countQuery).Scan(&total); err != nil {
-		return nil, fmt.Errorf("failed to count products: %w", err)
+		return nil, fmt.Errorf("failed to count products: %w", translate(err))
 	}
 
 	// Build order clause
@@ -240,7 +240,7 @@ func (r *PostgresProductRepository) List(ctx context.Context, params model.ListP
 
 	rows, err := r.db.QueryContext(ctx, query, params.PageSize, offset)
 	if err != nil {
-		return nil, fmt.Errorf("failed to list products: %w", err)
+		return nil, fmt.Errorf("failed to list products: %w", translate(err))
 	}
 	defer rows.Close()
 
@@ -278,7 +278,7 @@ func (r *PostgresProductRepository) Search(ctx context.Context, query string, pa
 	var total int
 	countQuery := `SELECT COUNT(*) FROM products WHERE active AND (name ILIKE $1 OR description ILIKE $1 OR sku ILIKE $1)`
 	if err := r.db.QueryRowContext(ctx, countQuery, searchPattern).Scan(&total); err != nil {
-		return nil, fmt.Errorf("failed to count search results: %w", err)
+		return nil, fmt.Errorf("failed to count search results: %w", translate(err))
 	}
 
 	orderClause := buildOrderClause(params.Sort, params.Order)
@@ -293,7 +293,7 @@ func (r *PostgresProductRepository) Search(ctx context.Context, query string, pa
 
 	rows, err := r.db.QueryContext(ctx, searchQuery, searchPattern, params.PageSize, offset)
 	if err != nil {
-		return nil, fmt.Errorf("failed to search products: %w", err)
+		return nil, fmt.Errorf("failed to search products: %w", translate(err))
 	}
 	defer rows.Close()
 
@@ -386,7 +386,7 @@ func (r *PostgresProductRepository) Reserve(ctx context.Context, orderID string,
 			INSERT INTO inventory_reservations (order_id, product_id, quantity)
 			VALUES ($1, $2, $3) ON CONFLICT DO NOTHING`, orderID, it.ProductID, it.Quantity)
 		if err != nil {
-			return fmt.Errorf("record reservation: %w", err)
+			return fmt.Errorf("record reservation: %w", translate(err))
 		}
 		if n, err := inserted.RowsAffected(); err != nil {
 			return err
@@ -420,7 +420,7 @@ func (r *PostgresProductRepository) Release(ctx context.Context, orderID string)
 		UPDATE products p SET stock = p.stock + freed.quantity, updated_at = NOW()
 		FROM freed WHERE p.id = freed.product_id`, orderID)
 	if err != nil {
-		return fmt.Errorf("release stock: %w", err)
+		return fmt.Errorf("release stock: %w", translate(err))
 	}
 	return nil
 }
@@ -434,7 +434,7 @@ func (r *PostgresProductRepository) GetStock(ctx context.Context, id string) (in
 		return 0, fmt.Errorf("product %w", model.ErrNotFound)
 	}
 	if err != nil {
-		return 0, fmt.Errorf("failed to get stock: %w", err)
+		return 0, fmt.Errorf("failed to get stock: %w", translate(err))
 	}
 	return stock, nil
 }
@@ -452,6 +452,9 @@ func translate(err error) error {
 			return fmt.Errorf("SKU %w", model.ErrConflict)
 		case "foreign_key_violation":
 			return fmt.Errorf("%w: unknown category", model.ErrInvalid)
+		}
+		if pqErr.Code.Class() == "22" { // wrong data, such as a zero byte in a text
+			return fmt.Errorf("%w: a value is too long, too large or contains invalid characters", model.ErrInvalid)
 		}
 	}
 	return err
@@ -493,7 +496,7 @@ func scanProducts(rows *sql.Rows) ([]model.Product, error) {
 		products = append(products, p)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("error iterating products: %w", err)
+		return nil, fmt.Errorf("error iterating products: %w", translate(err))
 	}
 	return products, nil
 }

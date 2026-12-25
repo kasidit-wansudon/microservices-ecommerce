@@ -124,7 +124,7 @@ type CreateCategoryRequest struct {
 
 // ListParams holds pagination parameters.
 type ListParams struct {
-	Page     int    `form:"page" binding:"gte=0"`
+	Page     int    `form:"page" binding:"gte=0,lte=1000000"`
 	PageSize int    `form:"page_size" binding:"gte=0,lte=100"`
 	Sort     string `form:"sort"`
 	Order    string `form:"order"`

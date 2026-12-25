@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 
@@ -162,5 +163,26 @@ func TestSearchAndConstraints(t *testing.T) {
 	orphan := &model.Product{Name: "x", Price: 1, SKU: uuid.NewString(), CategoryID: "nope"}
 	if err := repo.Create(ctx, orphan); !errors.Is(err, model.ErrInvalid) {
 		t.Errorf("unknown category: want ErrInvalid, got %v", err)
+	}
+}
+
+func TestTextThatCannotBeStoredIsInvalid(t *testing.T) {
+	repo, ctx := newTestRepo(t), context.Background()
+	_, get := repo.GetByID(ctx, "a\x00b")
+	_, search := repo.Search(ctx, "\xff", model.ListParams{})
+	_, stock := repo.GetStock(ctx, "a\x00b")
+	for what, err := range map[string]error{
+		"get":        get,
+		"search":     search,
+		"stock":      stock,
+		"delete":     repo.Delete(ctx, "a\x00b"),
+		"name":       repo.Create(ctx, &model.Product{Name: "a\x00b", Price: 1, SKU: uuid.NewString()}),
+		"attributes": repo.Create(ctx, &model.Product{Name: "x", Price: 1, SKU: uuid.NewString(), Attributes: model.JSONMap{"a": "\x00"}}),
+		"long SKU":   repo.Create(ctx, &model.Product{Name: "x", Price: 1, SKU: strings.Repeat("s", 101)}),
+		"category":   repo.CreateCategory(ctx, &model.Category{Name: "a\x00b"}),
+	} {
+		if !errors.Is(err, model.ErrInvalid) {
+			t.Errorf("%s: want ErrInvalid, got %v", what, err)
+		}
 	}
 }

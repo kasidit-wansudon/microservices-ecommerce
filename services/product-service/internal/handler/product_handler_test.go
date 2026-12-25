@@ -36,6 +36,8 @@ func TestProductRoutes(t *testing.T) {
 		{"customer may not create", "POST", "/api/v1/products", "user", valid, 403},
 		{"anonymous may not delete", "DELETE", "/api/v1/products/1", "", "", 403},
 		{"price must be positive", "POST", "/api/v1/products", "admin", `{"name":"Lamp","price":0,"sku":"L-1"}`, 400},
+		{"endless page number", "GET", "/api/v1/products?page=9223372036854775807&page_size=100", "", "", 400},
+		{"endless page number in search", "GET", "/api/v1/products/search?q=a&page=9223372036854775807", "", "", 400},
 		{"unknown product", "GET", "/api/v1/products/nope", "", "", 404},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
