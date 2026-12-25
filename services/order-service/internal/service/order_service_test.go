@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"reflect"
 	"slices"
@@ -76,10 +77,12 @@ type shop struct {
 	payErr    error
 	async     bool
 	refundErr error
-	paid      map[string]float64
-	refunds   []string
-	events    []string
-	lastEvent OrderEvent
+	// for the next ReleaseInventory only
+	releaseErr error
+	paid       map[string]float64
+	refunds    []string
+	events     []string
+	lastEvent  OrderEvent
 }
 
 func (s *shop) Quote(_ context.Context, items []model.CreateOrderItem) ([]model.OrderItem, error) {
@@ -104,6 +107,10 @@ func (s *shop) ReserveInventory(_ context.Context, orderID string, items []model
 func (s *shop) ReleaseInventory(ctx context.Context, orderID string) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
+	}
+	if err := s.releaseErr; err != nil {
+		s.releaseErr = nil
+		return err
 	}
 	s.stock += s.reserved[orderID]
 	delete(s.reserved, orderID)
@@ -270,6 +277,23 @@ func TestPaymentFinishedLater(t *testing.T) {
 		}
 	})
 
+	t.Run("failed while the product service is down", func(t *testing.T) {
+		s, repo, sh := setup()
+		sh.async = true
+		o := create(t, s, 1)
+		sh.releaseErr = errors.New("product service is down")
+		if err := s.HandlePayment(ctx, o.ID, o.PaymentID, false, "card declined"); err == nil {
+			t.Error("the event has to be delivered again")
+		}
+		if err := s.HandlePayment(ctx, o.ID, o.PaymentID, false, "card declined"); err != nil {
+			t.Fatal(err)
+		}
+		wantStatus(t, repo, o.ID, model.OrderStatusCancelled)
+		if sh.stock != 10 || len(sh.events) != 1 {
+			t.Errorf("stock %d, events %v", sh.stock, sh.events)
+		}
+	})
+
 	t.Run("event overtakes the saga", func(t *testing.T) {
 		s, repo, _ := setup()
 		repo.orders["o1"] = model.Order{ID: "o1", Status: model.OrderStatusPending, CreatedAt: time.Now()}
@@ -287,26 +311,97 @@ func TestPaymentFinishedLater(t *testing.T) {
 
 func TestCancelOrder(t *testing.T) {
 	ctx := context.Background()
-	s, repo, sh := setup()
-	o := create(t, s, 4)
+	cancelledOnce := []string{"order.confirmed", "order.cancelled"}
 
-	sh.refundErr = errors.New("payment service is down")
-	if err := s.CancelOrder(ctx, o.ID); err == nil {
-		t.Fatal("expected an error")
-	}
-	wantStatus(t, repo, o.ID, model.OrderStatusConfirmed) // so it can be tried again
+	t.Run("refund refused", func(t *testing.T) {
+		s, repo, sh := setup()
+		o := create(t, s, 4)
+		sh.refundErr = fmt.Errorf("%w: refund refused", model.ErrRejected)
+		if err := s.CancelOrder(ctx, o.ID); !errors.Is(err, model.ErrRejected) {
+			t.Fatalf("want ErrRejected, got %v", err)
+		}
+		wantStatus(t, repo, o.ID, model.OrderStatusConfirmed) // the customer paid and gets the goods
+		if sh.stock != 6 || len(sh.events) != 1 {
+			t.Errorf("stock %d, events %v", sh.stock, sh.events)
+		}
 
-	sh.refundErr = nil
-	if err := s.CancelOrder(ctx, o.ID); err != nil {
-		t.Fatal(err)
-	}
-	wantStatus(t, repo, o.ID, model.OrderStatusCancelled)
-	if sh.stock != 10 || len(sh.refunds) != 1 {
-		t.Errorf("stock %d, refunds %v", sh.stock, sh.refunds)
-	}
-	if err := s.CancelOrder(ctx, o.ID); !errors.Is(err, model.ErrConflict) {
-		t.Errorf("cancelling twice: %v", err)
-	}
+		sh.refundErr = nil
+		if err := s.CancelOrder(ctx, o.ID); err != nil {
+			t.Fatal(err)
+		}
+		wantStatus(t, repo, o.ID, model.OrderStatusCancelled)
+		if sh.stock != 10 || len(sh.refunds) != 1 || !reflect.DeepEqual(sh.events, cancelledOnce) {
+			t.Errorf("stock %d, refunds %v, events %v", sh.stock, sh.refunds, sh.events)
+		}
+	})
+
+	t.Run("refund without an answer", func(t *testing.T) {
+		s, repo, sh := setup()
+		o := create(t, s, 4)
+		sh.refundErr = context.DeadlineExceeded
+		if err := s.CancelOrder(ctx, o.ID); !errors.Is(err, model.ErrUnfinished) {
+			t.Fatalf("want ErrUnfinished, got %v", err)
+		}
+		// The money may be on its way back, so nothing may be shipped.
+		wantStatus(t, repo, o.ID, model.OrderStatusCancelled)
+		if err := s.UpdateOrderStatus(ctx, o.ID, model.OrderStatusShipping); !errors.Is(err, model.ErrConflict) {
+			t.Errorf("shipping it: %v", err)
+		}
+
+		sh.refundErr = nil
+		if err := s.CancelOrder(ctx, o.ID); err != nil {
+			t.Fatal(err)
+		}
+		if sh.stock != 10 || len(sh.refunds) != 1 || !reflect.DeepEqual(sh.events, cancelledOnce) {
+			t.Errorf("stock %d, refunds %v, events %v", sh.stock, sh.refunds, sh.events)
+		}
+	})
+
+	t.Run("stock not returned", func(t *testing.T) {
+		s, _, sh := setup()
+		o := create(t, s, 4)
+		sh.releaseErr = errors.New("product service is down")
+		if err := s.CancelOrder(ctx, o.ID); !errors.Is(err, model.ErrUnfinished) {
+			t.Fatalf("want ErrUnfinished, got %v", err)
+		}
+		if err := s.CancelOrder(ctx, o.ID); err != nil {
+			t.Fatal(err)
+		}
+		if sh.stock != 10 || !reflect.DeepEqual(sh.events, cancelledOnce) {
+			t.Errorf("stock %d, events %v", sh.stock, sh.events)
+		}
+	})
+
+	t.Run("process killed after the status was stored", func(t *testing.T) {
+		s, repo, sh := setup()
+		o := create(t, s, 4)
+		stored := repo.orders[o.ID]
+		stored.Status = model.OrderStatusCancelled
+		repo.orders[o.ID] = stored
+		if err := s.CancelOrder(ctx, o.ID); err != nil {
+			t.Fatal(err)
+		}
+		if sh.stock != 10 || !reflect.DeepEqual(sh.refunds, []string{o.PaymentID}) {
+			t.Errorf("stock %d, refunds %v", sh.stock, sh.refunds)
+		}
+	})
+
+	t.Run("process killed while the order was created", func(t *testing.T) {
+		s, repo, sh := setup()
+		sh.stock, sh.reserved["o1"] = 9, 1
+		repo.orders["o1"] = model.Order{ID: "o1", Status: model.OrderStatusPending, CreatedAt: time.Now()}
+		if err := s.CancelOrder(ctx, "o1"); !errors.Is(err, model.ErrConflict) {
+			t.Errorf("the saga is still running: %v", err)
+		}
+		repo.orders["o1"] = model.Order{ID: "o1", Status: model.OrderStatusPending, CreatedAt: time.Now().Add(-time.Hour)}
+		if err := s.CancelOrder(ctx, "o1"); err != nil {
+			t.Fatal(err)
+		}
+		wantStatus(t, repo, "o1", model.OrderStatusCancelled)
+		if sh.stock != 10 {
+			t.Errorf("stock %d", sh.stock)
+		}
+	})
 }
 
 func TestStatusOnlyMovesForward(t *testing.T) {

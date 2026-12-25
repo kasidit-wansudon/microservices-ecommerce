@@ -169,38 +169,59 @@ func (s *OrderService) UpdateOrderStatus(ctx context.Context, id, status string)
 }
 
 // CancelOrder cancels an order that was not shipped yet, gives the money back
-// and returns the items to the stock.
+// and returns the items to the stock. Both are safe to repeat, so cancelling a
+// cancelled order finishes what an earlier attempt could not.
 func (s *OrderService) CancelOrder(ctx context.Context, id string) error {
 	order, err := s.repo.GetByID(ctx, id)
 	if err != nil {
 		return err
 	}
 	previous := order.Status
-	if previous != model.OrderStatusConfirmed && previous != model.OrderStatusPaymentProcessing {
+	switch {
+	case previous == model.OrderStatusConfirmed, previous == model.OrderStatusPaymentProcessing:
+	case previous == model.OrderStatusPending && time.Since(order.CreatedAt) >= abandonedAfter:
+		// If it was charged after all, the payment event brings the money back.
+	case previous == model.OrderStatusCancelled:
+	default:
 		return fmt.Errorf("%w: order is %s", model.ErrConflict, previous)
 	}
 	ctx = context.WithoutCancel(ctx)
 
-	// Changing the status first makes sure that only one request gets past here
-	// and that the order is not shipped in the meantime.
-	changed, err := s.repo.Transition(ctx, id, model.OrderStatusCancelled, "", previous)
-	if err != nil {
-		return err
-	}
-	if !changed {
-		return fmt.Errorf("%w: order has just changed", model.ErrConflict)
-	}
-
-	if err := s.paymentClient.RefundPayment(ctx, order.PaymentID, "order cancelled"); err != nil {
-		if _, undoErr := s.repo.Transition(ctx, id, previous, "", model.OrderStatusCancelled); undoErr != nil {
-			log.Printf("order %s: cancelled but NOT refunded: %v", id, undoErr)
+	if previous != model.OrderStatusCancelled {
+		// Changing the status first makes sure that only one request gets past
+		// here and that the order is not shipped in the meantime.
+		changed, err := s.repo.Transition(ctx, id, model.OrderStatusCancelled, "", previous)
+		if err != nil {
+			return err
 		}
-		return fmt.Errorf("refund order: %w", err)
+		if !changed {
+			return fmt.Errorf("%w: order has just changed", model.ErrConflict)
+		}
 	}
-	s.release(ctx, id)
 
-	order.Status = model.OrderStatusCancelled
-	s.publish(ctx, "order.cancelled", order, previous, "cancelled on request")
+	var refundErr error
+	if order.PaymentID != "" {
+		refundErr = s.paymentClient.RefundPayment(ctx, order.PaymentID, "order cancelled")
+	}
+	if errors.Is(refundErr, model.ErrRejected) {
+		// The money certainly stays where it is, so the order goes on. After any
+		// other error it may be on its way back, and nothing may be shipped.
+		if previous != model.OrderStatusCancelled {
+			if _, undoErr := s.repo.Transition(ctx, id, previous, "", model.OrderStatusCancelled); undoErr != nil {
+				log.Printf("order %s: cancelled but NOT refunded: %v", id, undoErr)
+			}
+		}
+		return fmt.Errorf("refund order: %w", refundErr)
+	}
+	releaseErr := s.productClient.ReleaseInventory(ctx, id)
+
+	if previous != model.OrderStatusCancelled {
+		order.Status = model.OrderStatusCancelled
+		s.publish(ctx, "order.cancelled", order, previous, "cancelled on request")
+	}
+	if refundErr != nil || releaseErr != nil {
+		return fmt.Errorf("%w: refund: %v, stock: %v", model.ErrUnfinished, refundErr, releaseErr)
+	}
 	return nil
 }
 
@@ -243,24 +264,19 @@ func (s *OrderService) HandlePayment(ctx context.Context, orderID, paymentID str
 			s.publish(ctx, "order.confirmed", order, previous, "")
 			return nil
 		}
-		s.release(ctx, orderID)
 		if reason == "" {
 			reason = "the payment failed"
 		}
 		s.publish(ctx, "order.cancelled", order, previous, reason)
-		return nil
+		return s.productClient.ReleaseInventory(ctx, orderID)
 
 	case previous == model.OrderStatusCancelled && succeeded:
 		// Paid in the moment the order was cancelled, or after we gave up.
 		return s.paymentClient.RefundPayment(ctx, paymentID, "order was already cancelled")
+
+	case previous == model.OrderStatusCancelled:
+		// The first delivery of this event may have failed to return the stock.
+		return s.productClient.ReleaseInventory(ctx, orderID)
 	}
 	return nil
-}
-
-// release puts the items back. Failing here only keeps stock blocked, so it is
-// logged and does not undo the cancellation.
-func (s *OrderService) release(ctx context.Context, orderID string) {
-	if err := s.productClient.ReleaseInventory(ctx, orderID); err != nil {
-		log.Printf("order %s: stock was NOT released: %v", orderID, err)
-	}
 }

@@ -14,6 +14,9 @@ var (
 	ErrRejected = errors.New("rejected")
 	// ErrConflict means the order is not in a status that allows the action.
 	ErrConflict = errors.New("not possible in the current status")
+	// ErrUnfinished means the order is cancelled, but the refund or the return to
+	// stock is not certain yet. Cancelling again continues it.
+	ErrUnfinished = errors.New("the order is cancelled, but the refund or the return to stock is not confirmed yet; please cancel again")
 )
 
 // Currency is the only currency the shop sells in.

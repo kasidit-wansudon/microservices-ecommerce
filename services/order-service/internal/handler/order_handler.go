@@ -156,6 +156,9 @@ func respondError(c *gin.Context, err error, order *model.Order) {
 		status, message = http.StatusNotFound, err.Error()
 	case errors.Is(err, model.ErrRejected), errors.Is(err, model.ErrConflict):
 		status, message = http.StatusConflict, err.Error()
+	case errors.Is(err, model.ErrUnfinished):
+		message = model.ErrUnfinished.Error()
+		fallthrough
 	default:
 		log.Printf("%s %s: %v", c.Request.Method, c.Request.URL.Path, err)
 	}
