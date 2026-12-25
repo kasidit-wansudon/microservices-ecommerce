@@ -56,7 +56,7 @@ func TestWebhookSignature(t *testing.T) {
 		{"missing signature", secret, "", 400, model.PaymentStatusProcessing},
 		{"signed with another key", secret, signature("whsec_other", time.Now()), 400, model.PaymentStatusProcessing},
 		{"old message replayed", secret, signature(secret, time.Now().Add(-time.Hour)), 400, model.PaymentStatusProcessing},
-		{"no secret configured", "", signature("", time.Now()), 503, model.PaymentStatusProcessing},
+		{"no secret configured", "", signature("", time.Now()), 501, model.PaymentStatusProcessing},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			repo := &memoryRepo{payment: model.Payment{ID: "p1", Status: model.PaymentStatusProcessing}}

@@ -33,7 +33,9 @@ func (h *StripeWebhookHandler) RegisterRoutes(r *gin.Engine) {
 // makes Stripe deliver the event again later.
 func (h *StripeWebhookHandler) HandleWebhook(c *gin.Context) {
 	if h.webhookSecret == "" {
-		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "webhooks are not configured"})
+		// Not 503: anybody may call this, and the gateway shuts off a service that
+		// keeps answering with that.
+		c.JSON(http.StatusNotImplemented, gin.H{"error": "webhooks are not configured"})
 		return
 	}
 
